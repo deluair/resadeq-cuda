@@ -246,7 +246,7 @@ pub struct SimulationConfig {
     /// Optional annual temperature/weather anomaly standard deviation (deg C) when
     /// perturbing base temperatures (`0.0` = deterministic base profiles / weather pool only).
     pub temp_anomaly_std_c: f64,
-    /// Optional annual AR(1) load multiplier std (`0.0` = deterministic load traces).
+    /// Optional independent annual Gaussian load multiplier std (`0.0` = deterministic load traces).
     pub load_weather_std: f64,
     /// Minimum MW unserved threshold to count a loss-of-load hour (`default 1e-6`).
     pub lol_threshold_mw: f64,

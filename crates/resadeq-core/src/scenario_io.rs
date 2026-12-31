@@ -10,6 +10,7 @@ use crate::thermal::{FailureCluster, MarkovState, ThermalOutageModel, ThermalUni
 /// Parses a JSON string into `(AdequacySystem, SimulationConfig)`.
 pub fn parse_scenario_json(text: &str) -> ResadeqResult<(AdequacySystem, SimulationConfig)> {
     let root = JsonValue::parse(text)?;
+    validate_fields(&root)?;
     let hours_per_year = root
         .get("hours_per_year")
         .and_then(|v| v.as_usize())
@@ -42,7 +43,7 @@ pub fn parse_scenario_json(text: &str) -> ResadeqResult<(AdequacySystem, Simulat
         let renewable_mw = if let Some(rv) = zv.get("renewable_mw") {
             rv.as_f64_vec("renewable_mw")?
         } else {
-            vec![0.0; hours_per_year]
+            vec![0.0; load_mw.len()]
         };
         let temperature_c = if let Some(tv) = zv.get("temperature_c") {
             Some(tv.as_f64_vec("temperature_c")?)
@@ -406,10 +407,14 @@ pub fn parse_scenario_json(text: &str) -> ResadeqResult<(AdequacySystem, Simulat
         if let Some(lw) = sc.get("load_weather_std").and_then(|v| v.as_f64()) {
             cfg.load_weather_std = lw;
         }
+        if let Some(threshold) = sc.get("lol_threshold_mw").and_then(JsonValue::as_f64) {
+            cfg.lol_threshold_mw = threshold;
+        }
         if let Some(ld) = sc.get("lole_definition").and_then(|v| v.as_str()) {
             cfg.lole_definition = match ld {
                 "peak" | "daily_peak" => LoleDefinition::DailyPeakHour,
-                _ => LoleDefinition::DailyAnyHour,
+                "any" | "daily_any" | "daily_any_hour" => LoleDefinition::DailyAnyHour,
+                _ => return Err(ResadeqError::InvalidInput("invalid LOLE definition".into())),
             };
         }
     }
@@ -417,4 +422,78 @@ pub fn parse_scenario_json(text: &str) -> ResadeqResult<(AdequacySystem, Simulat
     sys.validate()?;
     cfg.validate()?;
     Ok((sys, cfg))
+}
+
+// A supplied invalid value must not activate a default intended for omitted fields.
+fn validate_fields(value: &JsonValue) -> ResadeqResult<()> {
+    match value {
+        JsonValue::Object(fields) => {
+            for (key, item) in fields {
+                let valid = match key.as_str() {
+                    "hours_per_year" | "n_years" | "seed" | "n_threads" | "zone_idx"
+                    | "from_zone" | "to_zone" => item.as_usize().is_some(),
+                    "simulation" => matches!(item, JsonValue::Object(_)),
+                    "zones" | "thermal_units" | "failure_clusters" | "storage_units"
+                    | "hydro_units" | "lines" | "weather_years" => item
+                        .as_array()
+                        .is_some_and(|a| a.iter().all(|v| matches!(v, JsonValue::Object(_)))),
+                    "id" | "model" | "lole_definition" => item.as_str().is_some(),
+                    "load_mw" | "renewable_mw" | "temperature_c" | "inflow_mwh"
+                    | "unit_indices" | "transition_matrix" | "availabilities" => {
+                        item.as_array().is_some()
+                    }
+                    "atc_mw"
+                    | "capacity_mw"
+                    | "charge_eff"
+                    | "charge_power_mw"
+                    | "cluster_availability_cap"
+                    | "cold_fail_multiplier"
+                    | "cold_threshold_c"
+                    | "common_mode_onset_prob"
+                    | "derated_availability"
+                    | "discharge_cost_per_mwh"
+                    | "discharge_eff"
+                    | "discharge_power_mw"
+                    | "dispatch_cost_per_mwh"
+                    | "eford"
+                    | "eford_derated"
+                    | "eford_full_out"
+                    | "energy_max_mwh"
+                    | "energy_min_mwh"
+                    | "firm_capacity_mw"
+                    | "initial_energy_mwh"
+                    | "load_weather_std"
+                    | "lol_threshold_mw"
+                    | "loss_rate"
+                    | "max_power_mw"
+                    | "mean_duration_h"
+                    | "min_release_mw"
+                    | "mttf_h"
+                    | "mttr_derated_h"
+                    | "mttr_full_h"
+                    | "mttr_h"
+                    | "self_discharge_per_h"
+                    | "severe_cold_c"
+                    | "temp_anomaly_std_c"
+                    | "turbine_eff"
+                    | "voll_per_mwh"
+                    | "wheeling_cost_per_mwh" => item.as_f64().is_some(),
+                    _ => true,
+                };
+                if !valid {
+                    return Err(ResadeqError::InvalidInput(format!(
+                        "invalid scenario field {key}"
+                    )));
+                }
+                validate_fields(item)?;
+            }
+        }
+        JsonValue::Array(values) => {
+            for item in values {
+                validate_fields(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }

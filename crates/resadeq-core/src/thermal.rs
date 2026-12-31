@@ -60,9 +60,14 @@ impl ThermalOutageModel {
         let mu = 1.0 / mttr_h;
         let rate_sum = lambda + mu;
         let eford = lambda / rate_sum;
-        let decay = (-rate_sum).exp();
-        let p_fail_1h = eford * (1.0 - decay);
-        let p_repair_1h = (1.0 - eford) * (1.0 - decay);
+        if !rate_sum.is_finite() {
+            return Err(ResadeqError::InvalidInput(
+                "unrepresentable outage rates".into(),
+            ));
+        }
+        let change = -(-rate_sum).exp_m1();
+        let p_fail_1h = eford * change;
+        let p_repair_1h = (mu / rate_sum) * change;
         Ok(Self::TwoState {
             mttf_h,
             mttr_h,
@@ -136,7 +141,7 @@ impl ThermalOutageModel {
                 sum += p;
                 cdf_matrix[r * k + c] = sum;
             }
-            if (sum - 1.0).abs() > 1e-6 {
+            if (sum - 1.0).abs() > 1e-12 {
                 return Err(ResadeqError::InvalidInput(format!(
                     "transition matrix row {r} sums to {sum}, expected 1.0"
                 )));
@@ -170,7 +175,9 @@ impl ThermalOutageModel {
         mttr_full_h: f64,
         mttr_derated_h: f64,
     ) -> ResadeqResult<Self> {
-        if eford_full_out < 0.0
+        if !eford_full_out.is_finite()
+            || !eford_derated.is_finite()
+            || eford_full_out < 0.0
             || eford_derated < 0.0
             || eford_full_out + eford_derated >= 1.0
             || !mttr_full_h.is_finite()
@@ -183,13 +190,13 @@ impl ThermalOutageModel {
             ));
         }
         let pi_0 = 1.0 - eford_full_out - eford_derated;
-        let p_20 = (1.0 - (-1.0 / mttr_full_h).exp()).min(0.999);
-        let p_10 = (1.0 - (-1.0 / mttr_derated_h).exp()).min(0.999);
+        let p_20 = -(-1.0 / mttr_full_h).exp_m1();
+        let p_10 = -(-1.0 / mttr_derated_h).exp_m1();
         // Set transitions from state 0 to states 1 and 2 to match exact stationary distribution:
         // pi_1 = pi_0 * p_01 / p_10 => p_01 = p_10 * (pi_1 / pi_0)
         // pi_2 = pi_0 * p_02 / p_20 => p_02 = p_20 * (pi_2 / pi_0)
-        let p_01 = (p_10 * (eford_derated / pi_0)).min(0.49);
-        let p_02 = (p_20 * (eford_full_out / pi_0)).min(0.49);
+        let p_01 = p_10 * (eford_derated / pi_0);
+        let p_02 = p_20 * (eford_full_out / pi_0);
         let p_00 = 1.0 - p_01 - p_02;
         if p_00 < 0.0 {
             return Err(ResadeqError::InvalidInput(
@@ -271,7 +278,7 @@ impl ThermalOutageModel {
             }
             Self::MultiState { stationary_cdf, .. } => {
                 for (idx, &c) in stationary_cdf.iter().enumerate() {
-                    if u <= c {
+                    if u < c {
                         return idx;
                     }
                 }
@@ -292,7 +299,7 @@ impl ThermalOutageModel {
                 ..
             } => {
                 if state == 0 {
-                    let p = (*p_fail_1h * fail_mult).min(0.999);
+                    let p = (*p_fail_1h * fail_mult).min(1.0);
                     if u < p {
                         1
                     } else {
@@ -312,7 +319,7 @@ impl ThermalOutageModel {
                 if (fail_mult - 1.0).abs() < 1e-12 || row != 0 {
                     let base = row * k;
                     for c in 0..k {
-                        if u <= cdf_matrix[base + c] {
+                        if u < cdf_matrix[base + c] {
                             return c;
                         }
                     }
@@ -321,7 +328,7 @@ impl ThermalOutageModel {
                     // Scale transitions out of full-capacity state 0 during cold-weather stress.
                     let base = 0;
                     let mut p_stay = cdf_matrix[base];
-                    let p_leave = ((1.0 - p_stay) * fail_mult).min(0.95);
+                    let p_leave = ((1.0 - p_stay) * fail_mult).min(1.0);
                     p_stay = 1.0 - p_leave;
                     if u < p_stay {
                         return 0;
@@ -330,7 +337,7 @@ impl ThermalOutageModel {
                     let rem_u = (u - p_stay) / p_leave.max(1e-15);
                     for c in 1..k {
                         let cum = (cdf_matrix[base + c] - cdf_matrix[base]) / denom;
-                        if rem_u <= cum {
+                        if rem_u < cum {
                             return c;
                         }
                     }
@@ -412,7 +419,7 @@ impl ThermalOutageModel {
                     }
                     acc += transition_matrix[base + c];
                     next_s = c;
-                    if target <= acc {
+                    if target < acc {
                         break;
                     }
                 }
@@ -423,7 +430,7 @@ impl ThermalOutageModel {
 }
 
 /// Computes the stationary distribution `pi` satisfying `pi * P = pi` via linear solve
-/// (`(P^T - I) pi = 0` with normalization row `sum(pi) = 1`) plus power-iteration refinement.
+/// (`(P^T - I) pi = 0` with normalization row `sum(pi) = 1`) using column-pivoted Householder QR.
 fn compute_stationary_distribution(k: usize, p: &[f64]) -> ResadeqResult<Vec<f64>> {
     let mut a = vec![0.0; k * k];
     let mut b = vec![0.0; k];
@@ -438,50 +445,39 @@ fn compute_stationary_distribution(k: usize, p: &[f64]) -> ResadeqResult<Vec<f64
     }
     b[k - 1] = 1.0;
 
-    // Gaussian elimination with partial pivoting.
-    for col in 0..k {
-        let mut piv = col;
-        let mut best = a[col * k + col].abs();
-        for r in (col + 1)..k {
-            let v = a[r * k + col].abs();
-            if v > best {
-                best = v;
-                piv = r;
+    let mut order: Vec<_> = (0..k).collect();
+    let mut v = vec![0.; k];
+    for j in 0..k {
+        let mut pivot = j;
+        let mut best = 0.;
+        for col in j..k {
+            let norm = (j..k).map(|r| a[r * k + col].powi(2)).sum::<f64>().sqrt();
+            if norm > best {
+                pivot = col;
+                best = norm;
             }
         }
-        if best < 1e-12 {
-            // Fall back to power iteration if reducible/periodic structure causes pivot degeneracy.
-            let mut pi = vec![1.0 / (k as f64); k];
-            let mut next = vec![0.0; k];
-            for _ in 0..2000 {
-                next.fill(0.0);
-                for r in 0..k {
-                    for c in 0..k {
-                        next[c] += pi[r] * p[r * k + c];
-                    }
-                }
-                let diff: f64 = pi.iter().zip(next.iter()).map(|(x, y)| (x - y).abs()).sum();
-                pi.copy_from_slice(&next);
-                if diff < 1e-14 {
-                    break;
-                }
-            }
-            return Ok(pi);
+        if best <= f64::EPSILON * k as f64 * (k as f64).sqrt() {
+            return Err(ResadeqError::InvalidInput(
+                "rank-deficient Markov balance equations, stationary law not identifiable".into(),
+            ));
         }
-        if piv != col {
-            for c in col..k {
-                a.swap(col * k + c, piv * k + c);
-            }
-            b.swap(col, piv);
+        order.swap(j, pivot);
+        for r in 0..k {
+            a.swap(r * k + j, r * k + pivot);
+            v[r] = a[r * k + j];
         }
-        let diag = a[col * k + col];
-        for r in (col + 1)..k {
-            let factor = a[r * k + col] / diag;
-            a[r * k + col] = 0.0;
-            for c in (col + 1)..k {
-                a[r * k + c] -= factor * a[col * k + c];
+        v[j] += best.copysign(v[j]);
+        let beta = 2. / v[j..].iter().map(|x| x * x).sum::<f64>();
+        for col in j..k {
+            let factor = beta * (j..k).map(|r| v[r] * a[r * k + col]).sum::<f64>();
+            for r in j..k {
+                a[r * k + col] -= factor * v[r];
             }
-            b[r] -= factor * b[col];
+        }
+        let factor = beta * (j..k).map(|r| v[r] * b[r]).sum::<f64>();
+        for r in j..k {
+            b[r] -= factor * v[r];
         }
     }
 
@@ -493,6 +489,15 @@ fn compute_stationary_distribution(k: usize, p: &[f64]) -> ResadeqResult<Vec<f64
         }
         x[r] = sum / a[r * k + r];
     }
+    for (j, &idx) in order.iter().enumerate() {
+        v[idx] = x[j];
+    }
+    let mut x = v;
+    if x.iter().any(|val| !val.is_finite() || *val < -1e-10) {
+        return Err(ResadeqError::NumericalError(
+            "invalid stationary probabilities".into(),
+        ));
+    }
     let total: f64 = x.iter().map(|v| v.max(0.0)).sum();
     if total <= 0.0 {
         return Err(ResadeqError::NumericalError(
@@ -501,6 +506,14 @@ fn compute_stationary_distribution(k: usize, p: &[f64]) -> ResadeqResult<Vec<f64
     }
     for v in &mut x {
         *v = v.max(0.0) / total;
+    }
+    for j in 0..k {
+        let predicted = (0..k).map(|r| x[r] * p[r * k + j]).sum::<f64>();
+        if (predicted - x[j]).abs() > 1e-10 {
+            return Err(ResadeqError::NumericalError(
+                "stationary balance residual exceeds tolerance".into(),
+            ));
+        }
     }
     Ok(x)
 }
@@ -553,7 +566,7 @@ pub struct FailureCluster {
     pub severe_cold_c: f64,
     /// Hourly probability of entering a cluster common-mode freeze/curtailment event at `<= severe_cold_c`.
     pub common_mode_onset_prob: f64,
-    /// Mean duration (hours) of a common-mode cluster event (`> 0`).
+    /// Mean duration (hours) of a common-mode cluster event (`>= 1`).
     pub mean_duration_h: f64,
     /// Multiplicative factor applied to unit failure transitions when `temp <= cold_threshold_c`.
     pub cold_fail_multiplier: f64,
@@ -596,9 +609,9 @@ impl FailureCluster {
                 self.id
             )));
         }
-        if !self.mean_duration_h.is_finite() || self.mean_duration_h <= 0.0 {
+        if !self.mean_duration_h.is_finite() || self.mean_duration_h < 1.0 {
             return Err(ResadeqError::InvalidInput(format!(
-                "cluster '{}' mean_duration_h must be > 0",
+                "cluster '{}' mean_duration_h must be >= 1",
                 self.id
             )));
         }
@@ -620,10 +633,10 @@ impl FailureCluster {
         Ok(())
     }
 
-    /// Computes `(cold_severity in [0,1], p_onset, p_recover)` for ambient temperature `temp_c`.
+    /// Computes `(cold_severity in [0,1], p_recover)` for ambient temperature `temp_c`.
     #[inline]
     pub fn hourly_rates(&self, temp_c: f64) -> (f64, f64) {
-        let p_recover = 1.0 - (-1.0 / self.mean_duration_h).exp();
+        let p_recover = 1.0 / self.mean_duration_h;
         if temp_c >= self.cold_threshold_c {
             return (0.0, p_recover);
         }

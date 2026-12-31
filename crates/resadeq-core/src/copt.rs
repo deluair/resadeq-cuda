@@ -47,8 +47,19 @@ pub fn evaluate_exact_copt(system: &AdequacySystem, step_mw: f64) -> ResadeqResu
         ));
     }
 
+    if !system.weather_years.is_empty() {
+        return Err(ResadeqError::InvalidInput(
+            "COPT requires a single fixed weather trace".into(),
+        ));
+    }
     let total_thermal = system.total_thermal_mw();
-    let max_bins = ((total_thermal / step_mw).round() as usize) + 1;
+    let max_bins = system.thermal_units.iter().try_fold(1usize, |bins, u| {
+        bins.checked_add((u.capacity_mw / step_mw).round() as usize)
+            .filter(|&n| n <= 10_000_000)
+            .ok_or_else(|| {
+                ResadeqError::InvalidInput("COPT exceeds 10 million bins, increase step_mw".into())
+            })
+    })?;
     let mut probs = vec![0.0_f64; max_bins];
     probs[0] = 1.0;
     let mut current_max_bin = 0usize;
@@ -90,23 +101,13 @@ pub fn evaluate_exact_copt(system: &AdequacySystem, step_mw: f64) -> ResadeqResu
         running_e += probs[b] * (b as f64) * step_mw;
     }
     cum_prob_lt[n_bins] = running_p;
+    expected_shortfall_at_bin[n_bins] = running_e;
 
     // Exact evaluation for arbitrary net load `req_mw`:
     // P(Avail < req_mw) and E[(req_mw - Avail)+] = sum_{b: b*step < req_mw} P(b) * (req_mw - b*step).
     let eval_hour = |req_mw: f64| -> (f64, f64) {
         if req_mw <= 1e-12 {
             return (0.0, 0.0);
-        }
-        let max_avail = (n_bins - 1) as f64 * step_mw;
-        if req_mw > max_avail + 1e-12 {
-            // Every state is strictly below `req_mw`.
-            let total_p: f64 = probs[..n_bins].iter().sum();
-            let mean_avail: f64 = probs[..n_bins]
-                .iter()
-                .enumerate()
-                .map(|(b, &p)| p * (b as f64) * step_mw)
-                .sum();
-            return (total_p, (req_mw - mean_avail).max(0.0));
         }
         // Smallest bin index `k` such that `k * step_mw >= req_mw - 1e-12` (so `b < k` means `b*step < req_mw`).
         let k = ((req_mw - 1e-12) / step_mw).ceil().max(0.0) as usize;
@@ -120,7 +121,7 @@ pub fn evaluate_exact_copt(system: &AdequacySystem, step_mw: f64) -> ResadeqResu
     let mut lolh = 0.0;
     let mut eue = 0.0;
     let hours = system.hours_per_year;
-    let n_days = hours / 24;
+    let n_days = hours.div_ceil(24);
     let mut lole_peak = 0.0;
 
     for h in 0..hours {
@@ -132,8 +133,7 @@ pub fn evaluate_exact_copt(system: &AdequacySystem, step_mw: f64) -> ResadeqResu
 
     for d in 0..n_days {
         let mut peak_req = 0.0_f64;
-        for hh in 0..24 {
-            let h = d * 24 + hh;
+        for h in d * 24..((d + 1) * 24).min(hours) {
             let req = (zone.load_mw[h] - zone.renewable_mw[h] - zone.firm_capacity_mw).max(0.0);
             if req > peak_req {
                 peak_req = req;

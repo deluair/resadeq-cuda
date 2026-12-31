@@ -5,3 +5,12 @@ __pycache__/
 .venv/
 .ruff_cache/
 benchmarks/workload_*.json
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE
+*.log
+*.dta

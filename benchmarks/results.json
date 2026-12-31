@@ -1,44 +1,488 @@
 {
-  "repo": "resadeq-cuda",
-  "crate": "resadeq",
-  "domain": "energy",
-  "measured_at_utc": "2026-12-31T02:00:59Z",
-  "primary_host": "m5",
-  "workload": "IEEE RTS-79 32-unit sequential chronological Monte Carlo, 10,000 synthetic years x 8,760 hours (87.6M unit-hours x 32)",
-  "engines": {
-    "rust_m5": {
-      "median_ms": 568.6241,
-      "scale_ms_median": 568.6241,
-      "peak_rss_mib": 4.797,
-      "execution": "multi-threaded std::thread::scope (10 threads)"
+  "host": {
+    "os": "macOS-27.3.1-arm64-arm-64bit",
+    "architecture": "arm64",
+    "logical_cpus": 18,
+    "workers": 12,
+    "cpu": "Apple M5 Max",
+    "memory_bytes": 38654705664
+  },
+  "versions": {
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python": "3.12.14",
+    "numpy": "2.6.0",
+    "scipy": "1.18.1",
+    "Rscript": null
+  },
+  "flags": {
+    "rust": "--release -C target-cpu=native",
+    "clang": [
+      "-O3",
+      "-mcpu=native",
+      "-pthread"
+    ]
+  },
+  "workload": {
+    "years_per_profile": 100000,
+    "hours_per_year": 8760,
+    "seed": 20261231,
+    "warmups": 1,
+    "runs": 9,
+    "annual_columns": [
+      "loss_days",
+      "loss_hours",
+      "unserved_mwh"
+    ],
+    "annual_storage": "row-major signed little-endian int32"
+  },
+  "diagnostics": {
+    "dispatch_cases": 7,
+    "dispatch_max_abs_diff": 5.684341886080802e-14,
+    "copt_100k_relative_errors": {
+      "lolh_hours_per_yr": 0.00044138160022677564,
+      "eue_mwh_per_yr": 0.0009674214391358626
     },
-    "rust_1t_m5": {
-      "median_ms": 1830.2044,
-      "scale_ms_median": 1830.2044,
-      "peak_rss_mib": 3.883,
-      "execution": "single-threaded Rust (--threads 1)"
-    },
-    "python_m5": {
-      "median_ms": 19618.0615,
-      "scale_ms_median": 19618.0615,
-      "peak_rss_mib": 93.594,
-      "execution": "vectorized NumPy (batch=200 years)"
+    "copt_peak_lole_abs_diff": 0.003168297490248051,
+    "elcc": {
+      "mode": "elcc",
+      "kind": "marginal",
+      "resource": "wind",
+      "n_years": 1000,
+      "evaluated_nameplate_mw": 100.0,
+      "elcc_mw": 21.019788744740545,
+      "elcc_fraction": 0.21019788744740545,
+      "base_calibration_mw": 517.4797736068572,
+      "base_metric": 0.1,
+      "post_metric": 0.079,
+      "matched_metric": 0.079,
+      "evaluations": 14,
+      "bracket_width_mw": 1.2080338359046294
     }
   },
-  "speedups": {
-    "rust_vs_python": 34.501,
-    "rust_1t_vs_python": 10.719,
-    "rust_mt_vs_1t": 3.219
+  "profiles": {
+    "ercot": {
+      "general_mc": {
+        "mode": "eval",
+        "se_method": "sample",
+        "n_years": 1000,
+        "n_threads": 18,
+        "lole_days_per_yr": 1.017,
+        "lole_se": 0.0410901374955035,
+        "lole_daily_any_hour": 1.017,
+        "lole_daily_peak_hour": 1.0,
+        "lolh_hours_per_yr": 1.991,
+        "lolh_se": 0.09280911880053934,
+        "eue_mwh_per_yr": 3744.318,
+        "eue_se": 206.5066358922735,
+        "neue_ppm": 7.673457563697605,
+        "eue_cvar95_mwh": 25360.86,
+        "curtailed_mwh_per_yr": 278540024.623,
+        "max_hourly_shortfall_mw": 7576.0,
+        "cluster_outage_hours_per_yr": 0.0,
+        "zone_eue_mwh_per_yr": [
+          3744.318
+        ],
+        "zone_lolh_hours_per_yr": [
+          1.991
+        ],
+        "min_storage_soc_mwh": [
+          0.0
+        ],
+        "min_hydro_soc_mwh": []
+      },
+      "average_solar_eue": {
+        "mode": "elcc",
+        "kind": "average",
+        "resource": "solar",
+        "n_years": 1000,
+        "evaluated_nameplate_mw": 1000.0,
+        "elcc_mw": 30.89281974649017,
+        "elcc_fraction": 0.03089281974649017,
+        "base_calibration_mw": 0.0,
+        "base_metric": 3744.318,
+        "post_metric": 3675.296036131912,
+        "matched_metric": 3744.232871829711,
+        "evaluations": 6,
+        "bracket_width_mw": 0.1250000000000142
+      },
+      "empirical": {
+        "sha256": "7ff15391e0ea0ff50f24298d3a98f6972095cd49f5e2ae492b4737e8905de84b",
+        "hours": 8760,
+        "demand_mwh": 487957087.0,
+        "vre_mwh": 182609250.0,
+        "peak_demand_mw": 83597.0,
+        "peak_net_mw": 69167.0,
+        "peak_net_lst": "2025-02-20 07:00"
+      },
+      "scenario": {
+        "firm_mw": 61591,
+        "block_mw": 5383,
+        "battery_mw": 2691,
+        "battery_mwh": 10764
+      },
+      "means": [
+        1.0208,
+        1.96069,
+        3721.84965
+      ],
+      "sample_se": [
+        0.004139329044717094,
+        0.009304553346940612,
+        20.44636092213303
+      ],
+      "engines": {
+        "rust_single": {
+          "runs_ms": [
+            106.107333,
+            106.780208,
+            107.807084,
+            107.35749999999999,
+            97.269667,
+            105.315667,
+            102.34708400000001,
+            104.787667,
+            100.33541699999999
+          ],
+          "median_ms": 105.315667,
+          "max_abs_diff": 0,
+          "checksum": [
+            102080,
+            196069,
+            372184965
+          ],
+          "annual_sha256": "0dfb5ab115afd061c2bd74d35059888db2e003cd85d87dce06b78be5b7801405",
+          "speedup_vs_numpy": 30.405474562488408,
+          "speedup_vs_clang_single": 1.5784356183966437
+        },
+        "clang_single": {
+          "runs_ms": [
+            184.230999947,
+            170.922000051,
+            166.233999968,
+            166.120000005,
+            166.136999965,
+            166.194000006,
+            166.208999991,
+            171.674000025,
+            175.588999987
+          ],
+          "median_ms": 166.233999968,
+          "max_abs_diff": 0,
+          "checksum": [
+            102080,
+            196069,
+            372184965
+          ],
+          "annual_sha256": "0dfb5ab115afd061c2bd74d35059888db2e003cd85d87dce06b78be5b7801405",
+          "speedup_vs_numpy": 19.263043869583942,
+          "speedup_vs_clang_single": 1.0
+        },
+        "rust_parallel": {
+          "runs_ms": [
+            12.773708,
+            12.469417,
+            12.444541,
+            12.133542,
+            12.146832999999999,
+            11.944125,
+            12.030333,
+            12.033583,
+            12.030583
+          ],
+          "median_ms": 12.133542,
+          "max_abs_diff": 0,
+          "checksum": [
+            102080,
+            196069,
+            372184965
+          ],
+          "annual_sha256": "0dfb5ab115afd061c2bd74d35059888db2e003cd85d87dce06b78be5b7801405",
+          "speedup_vs_numpy": 263.91080477572007,
+          "speedup_vs_clang_parallel": 1.532198921057017
+        },
+        "clang_parallel": {
+          "runs_ms": [
+            18.592000008,
+            18.636999965,
+            18.654000044,
+            18.631999969,
+            18.574000001,
+            18.590999961,
+            18.514999986,
+            18.376999974,
+            18.542000055
+          ],
+          "median_ms": 18.590999961,
+          "max_abs_diff": 0,
+          "checksum": [
+            102080,
+            196069,
+            372184965
+          ],
+          "annual_sha256": "0dfb5ab115afd061c2bd74d35059888db2e003cd85d87dce06b78be5b7801405",
+          "speedup_vs_numpy": 172.24317361720637,
+          "speedup_vs_clang_parallel": 1.0
+        },
+        "metal": {
+          "runs_ms": [
+            4.624000072,
+            3.871000051,
+            2.819000006,
+            2.838999987,
+            2.819999933,
+            2.817999959,
+            2.826999903,
+            2.809000015,
+            2.829999924
+          ],
+          "median_ms": 2.826999903,
+          "max_abs_diff": 0,
+          "checksum": [
+            102080,
+            196069,
+            372184965
+          ],
+          "annual_sha256": "0dfb5ab115afd061c2bd74d35059888db2e003cd85d87dce06b78be5b7801405",
+          "speedup_vs_numpy": 1132.7106274753912,
+          "speedup_vs_clang_parallel": 6.57622943010055
+        },
+        "numpy": {
+          "runs_ms": [
+            3357.19,
+            3258.136667,
+            3273.267417,
+            3271.923583,
+            3202.172834,
+            3046.039959,
+            3061.486209,
+            3053.195166,
+            3075.093625
+          ],
+          "median_ms": 3202.172834,
+          "max_abs_diff": 0,
+          "checksum": [
+            102080,
+            196069,
+            372184965
+          ],
+          "annual_sha256": "0dfb5ab115afd061c2bd74d35059888db2e003cd85d87dce06b78be5b7801405",
+          "speedup_vs_numpy": 1.0,
+          "speedup_vs_clang_parallel": 0.005805745325050747
+        }
+      }
+    },
+    "pjm": {
+      "general_mc": {
+        "mode": "eval",
+        "se_method": "sample",
+        "n_years": 1000,
+        "n_threads": 18,
+        "lole_days_per_yr": 0.39,
+        "lole_se": 0.02566239580706693,
+        "lole_daily_any_hour": 0.39,
+        "lole_daily_peak_hour": 0.34,
+        "lolh_hours_per_yr": 2.345,
+        "lolh_se": 0.1694363706046724,
+        "eue_mwh_per_yr": 14441.379,
+        "eue_se": 1144.5948916622735,
+        "neue_ppm": 17.126993341699986,
+        "eue_cvar95_mwh": 140644.1,
+        "curtailed_mwh_per_yr": 496597398.809,
+        "max_hourly_shortfall_mw": 15347.0,
+        "cluster_outage_hours_per_yr": 0.0,
+        "zone_eue_mwh_per_yr": [
+          14441.379
+        ],
+        "zone_lolh_hours_per_yr": [
+          2.345
+        ],
+        "min_storage_soc_mwh": [
+          0.0
+        ],
+        "min_hydro_soc_mwh": []
+      },
+      "average_solar_eue": {
+        "mode": "elcc",
+        "kind": "average",
+        "resource": "solar",
+        "n_years": 1000,
+        "evaluated_nameplate_mw": 1000.0,
+        "elcc_mw": 524.7982065290756,
+        "elcc_fraction": 0.5247982065290756,
+        "base_calibration_mw": 0.0,
+        "base_metric": 14441.379,
+        "post_metric": 12926.955967996053,
+        "matched_metric": 14441.37892608509,
+        "evaluations": 6,
+        "bracket_width_mw": 475.2017934709244
+      },
+      "empirical": {
+        "sha256": "3371983e72c79b7cb89eba35afe283fd5b2a920195d5895cc5626bee0bb9aa17",
+        "hours": 8760,
+        "demand_mwh": 843194057.0,
+        "vre_mwh": 56796731.0,
+        "peak_demand_mw": 160560.0,
+        "peak_net_mw": 150466.0,
+        "peak_net_lst": "2025-06-24 18:00"
+      },
+      "scenario": {
+        "firm_mw": 135119,
+        "block_mw": 12058,
+        "battery_mw": 6029,
+        "battery_mwh": 24116
+      },
+      "means": [
+        0.41293,
+        2.53186,
+        15551.12913
+      ],
+      "sample_se": [
+        0.002593271177790612,
+        0.01736282995604706,
+        117.87776759795018
+      ],
+      "engines": {
+        "rust_single": {
+          "runs_ms": [
+            47.638167,
+            47.61025,
+            47.438041,
+            47.668083,
+            47.641166999999996,
+            47.601040999999995,
+            47.487708,
+            47.5745,
+            47.542791
+          ],
+          "median_ms": 47.601040999999995,
+          "max_abs_diff": 0,
+          "checksum": [
+            41293,
+            253186,
+            1555112913
+          ],
+          "annual_sha256": "da20989d6c56cdde15bc6e88d70319733cdc3e681d26b2fa5fb1cb36ffe3832b",
+          "speedup_vs_numpy": 64.59007902789354,
+          "speedup_vs_clang_single": 3.20631643480234
+        },
+        "clang_single": {
+          "runs_ms": [
+            152.624000072,
+            152.725000024,
+            152.677000046,
+            152.523000002,
+            152.202000022,
+            152.342000008,
+            152.432999969,
+            152.638000011,
+            158.479000092
+          ],
+          "median_ms": 152.624000072,
+          "max_abs_diff": 0,
+          "checksum": [
+            41293,
+            253186,
+            1555112913
+          ],
+          "annual_sha256": "da20989d6c56cdde15bc6e88d70319733cdc3e681d26b2fa5fb1cb36ffe3832b",
+          "speedup_vs_numpy": 20.144636482791604,
+          "speedup_vs_clang_single": 1.0
+        },
+        "rust_parallel": {
+          "runs_ms": [
+            6.5117910000000006,
+            6.328708,
+            6.311125,
+            6.316167,
+            6.3183750000000005,
+            6.325540999999999,
+            6.314542,
+            6.3325,
+            6.12975
+          ],
+          "median_ms": 6.3183750000000005,
+          "max_abs_diff": 0,
+          "checksum": [
+            41293,
+            253186,
+            1555112913
+          ],
+          "annual_sha256": "da20989d6c56cdde15bc6e88d70319733cdc3e681d26b2fa5fb1cb36ffe3832b",
+          "speedup_vs_numpy": 486.60533760658393,
+          "speedup_vs_clang_parallel": 2.7633687519338435
+        },
+        "clang_parallel": {
+          "runs_ms": [
+            16.332000017,
+            17.460000038,
+            17.524999976,
+            17.558000088,
+            17.456999898,
+            17.493999958,
+            17.524000049,
+            16.343000054,
+            16.373999953
+          ],
+          "median_ms": 17.460000038,
+          "max_abs_diff": 0,
+          "checksum": [
+            41293,
+            253186,
+            1555112913
+          ],
+          "annual_sha256": "da20989d6c56cdde15bc6e88d70319733cdc3e681d26b2fa5fb1cb36ffe3832b",
+          "speedup_vs_numpy": 176.0913512776935,
+          "speedup_vs_clang_parallel": 1.0
+        },
+        "metal": {
+          "runs_ms": [
+            6.222000003,
+            5.296999931,
+            4.575000048,
+            3.991999984,
+            3.84799993,
+            3.518999934,
+            3.332000017,
+            3.286000013,
+            2.999000072
+          ],
+          "median_ms": 3.84799993,
+          "max_abs_diff": 0,
+          "checksum": [
+            41293,
+            253186,
+            1555112913
+          ],
+          "annual_sha256": "da20989d6c56cdde15bc6e88d70319733cdc3e681d26b2fa5fb1cb36ffe3832b",
+          "speedup_vs_numpy": 799.0007941606174,
+          "speedup_vs_clang_parallel": 4.5374221298387605
+        },
+        "numpy": {
+          "runs_ms": [
+            3034.262875,
+            3042.422292,
+            3074.555,
+            3197.980333,
+            3105.308584,
+            3029.657583,
+            3036.041583,
+            3196.431833,
+            3170.800959
+          ],
+          "median_ms": 3074.555,
+          "max_abs_diff": 0,
+          "checksum": [
+            41293,
+            253186,
+            1555112913
+          ],
+          "annual_sha256": "da20989d6c56cdde15bc6e88d70319733cdc3e681d26b2fa5fb1cb36ffe3832b",
+          "speedup_vs_numpy": 1.0,
+          "speedup_vs_clang_parallel": 0.005678870613145643
+        }
+      }
+    }
   },
-  "parity": {
-    "max_abs_diff": 4.256e-11,
-    "dispatch_vs_scipy_linprog_max_abs_diff": 4.256e-11,
-    "copt_100k_lole_abs_diff": 0.003168,
-    "copt_100k_lolh_rel_diff": 0.0004414,
-    "copt_100k_eue_rel_diff": 0.0009674,
-    "thread_invariance_abs_diff": 0.0,
-    "elcc_marginal_fraction": 0.210198,
-    "elcc_match_err": 0.0,
-    "rts79_vs_numpy_lolh_rel_diff": 0.006826
-  }
+  "measured_at_utc": "2026-12-31T06:04:10+00:00"
 }

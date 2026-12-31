@@ -87,9 +87,11 @@ impl ElccResource {
                 let z = sys.zones.get_mut(*zone_idx).ok_or_else(|| {
                     ResadeqError::InvalidInput(format!("invalid ELCC zone_idx {zone_idx}"))
                 })?;
-                if hourly_mw.len() != sys.hours_per_year {
+                if hourly_mw.len() != sys.hours_per_year
+                    || hourly_mw.iter().any(|x| !x.is_finite() || *x < 0.)
+                {
                     return Err(ResadeqError::InvalidInput(
-                        "ELCC hourly_mw length mismatch".to_string(),
+                        "ELCC invalid hourly_mw profile".to_string(),
                     ));
                 }
                 for (h, &v) in hourly_mw.iter().enumerate() {
@@ -119,9 +121,11 @@ impl ElccResource {
                     let z = sys.zones.get_mut(*zone_idx).ok_or_else(|| {
                         ResadeqError::InvalidInput(format!("invalid ELCC zone_idx {zone_idx}"))
                     })?;
-                    if hourly_mw.len() != sys.hours_per_year {
+                    if hourly_mw.len() != sys.hours_per_year
+                        || hourly_mw.iter().any(|x| !x.is_finite() || *x < 0.)
+                    {
                         return Err(ResadeqError::InvalidInput(
-                            "ELCC portfolio hourly_mw length mismatch".to_string(),
+                            "ELCC portfolio invalid hourly_mw profile".to_string(),
                         ));
                     }
                     for (h, &v) in hourly_mw.iter().enumerate() {
@@ -163,6 +167,25 @@ pub struct ElccConfig {
     pub tol_metric: f64,
     /// Maximum root-finding iterations per stage.
     pub max_iters: usize,
+}
+
+impl ElccConfig {
+    fn validate(&self, system: &AdequacySystem) -> ResadeqResult<()> {
+        if self.firm_zone_idx >= system.zones.len()
+            || !self.target.value().is_finite()
+            || self.target.value() < 0.
+            || !self.tol_mw.is_finite()
+            || self.tol_mw <= 0.
+            || !self.tol_metric.is_finite()
+            || self.tol_metric < 0.
+            || self.max_iters == 0
+        {
+            return Err(ResadeqError::InvalidInput(
+                "invalid ELCC zone, target, tolerance or iteration limit".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for ElccConfig {
@@ -297,7 +320,12 @@ where
         evals += 1;
     }
 
-    Ok((b, fb, evals, (c - b).abs()))
+    if fb.abs() <= tol_f {
+        return Ok((b, fb, evals, (c - b).abs()));
+    }
+    Err(ResadeqError::NumericalError(
+        "ELCC iteration limit reached".into(),
+    ))
 }
 
 /// Calibrates `base_system` by adjusting `zones[firm_zone_idx].firm_capacity_mw` via CRN
@@ -310,11 +338,7 @@ pub fn calibrate_system_to_target(
 ) -> ResadeqResult<(f64, f64, usize)> {
     base_system.validate()?;
     sim_cfg.validate()?;
-    if elcc_cfg.firm_zone_idx >= base_system.zones.len() {
-        return Err(ResadeqError::InvalidInput(
-            "firm_zone_idx out of bounds".to_string(),
-        ));
-    }
+    elcc_cfg.validate(base_system)?;
 
     let target_val = elcc_cfg.target.value();
     let eval_offset = |offset: f64| -> ResadeqResult<f64> {
@@ -407,6 +431,7 @@ pub fn compute_marginal_elcc(
         ));
     }
 
+    elcc_cfg.validate(base_system)?;
     let mut work_base = base_system.clone();
     let mut evals = 0usize;
     let mut base_cal_mw = 0.0;
@@ -455,30 +480,19 @@ pub fn compute_marginal_elcc(
 
     let lo = 0.0;
     let flo = base_val - post_val; // >= 0
-    let mut hi = delta_mw;
-    let mut fhi = eval_firm(hi)?;
+    let hi = delta_mw;
+    let fhi = eval_firm(hi)?;
     evals += 1;
-    // Allow slight super-100% bracket if thermal/portfolio synergy or MC jitter occurs.
-    if fhi > 0.0 {
-        hi *= 1.5;
-        fhi = eval_firm(hi)?;
-        evals += 1;
-    }
-
-    let (root, f_res, sub_evals, width) = if fhi > 0.0 {
-        (hi, fhi, 0, 0.0)
-    } else {
-        brent_bisect_monotone(
-            lo,
-            hi,
-            flo,
-            fhi,
-            elcc_cfg.tol_mw,
-            elcc_cfg.tol_metric,
-            elcc_cfg.max_iters,
-            eval_firm,
-        )?
-    };
+    let (root, f_res, sub_evals, width) = brent_bisect_monotone(
+        lo,
+        hi,
+        flo,
+        fhi,
+        elcc_cfg.tol_mw,
+        elcc_cfg.tol_metric,
+        elcc_cfg.max_iters,
+        eval_firm,
+    )?;
     evals += sub_evals;
 
     let elcc_mw = root.clamp(0.0, delta_mw);
@@ -501,7 +515,7 @@ pub fn compute_marginal_elcc(
 /// If `elcc_cfg.calibrate_base_to_target` is true, calibrates `base_system` to `elcc_cfg.target`
 /// (e.g., `0.1 days/yr` LOLE), adds `resource`, and removes firm capacity `c_firm` from
 /// `post_system` via CRN Brent/bisection until reliability returns to `base_metric` (`~0.1 days/yr`).
-/// Otherwise finds firm capacity `c_firm` added to `base_system` that equals `post_metric`.
+/// With calibration disabled the same removal is matched to the original baseline.
 pub fn compute_average_elcc(
     base_system: &AdequacySystem,
     sim_cfg: &SimulationConfig,
@@ -515,6 +529,7 @@ pub fn compute_average_elcc(
         ));
     }
 
+    elcc_cfg.validate(base_system)?;
     let mut work_base = base_system.clone();
     let mut evals = 0usize;
     let mut base_cal_mw = 0.0;
@@ -562,29 +577,19 @@ pub fn compute_average_elcc(
 
     let lo = 0.0;
     let flo = post_val - base_val; // <= 0
-    let mut hi = nameplate_mw;
-    let mut fhi = eval_remove(hi)?;
+    let hi = nameplate_mw;
+    let fhi = eval_remove(hi)?;
     evals += 1;
-    if fhi < 0.0 {
-        hi *= 1.5;
-        fhi = eval_remove(hi)?;
-        evals += 1;
-    }
-
-    let (root, f_res, sub_evals, width) = if fhi < 0.0 {
-        (hi, fhi, 0, 0.0)
-    } else {
-        brent_bisect_monotone(
-            lo,
-            hi,
-            flo,
-            fhi,
-            elcc_cfg.tol_mw,
-            elcc_cfg.tol_metric,
-            elcc_cfg.max_iters,
-            eval_remove,
-        )?
-    };
+    let (root, f_res, sub_evals, width) = brent_bisect_monotone(
+        lo,
+        hi,
+        flo,
+        fhi,
+        elcc_cfg.tol_mw,
+        elcc_cfg.tol_metric,
+        elcc_cfg.max_iters,
+        eval_remove,
+    )?;
     evals += sub_evals;
 
     let elcc_mw = root.max(0.0);

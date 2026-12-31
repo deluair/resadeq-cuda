@@ -4,6 +4,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod screen;
+use resadeq_core::sim::{run_with_uncertainty, StandardError};
+use resadeq_core::trace::Trace;
 use std::env;
 use std::fs;
 use std::process::ExitCode;
@@ -12,15 +15,21 @@ use resadeq_core::json::{fmt_f64, json_str, JsonValue};
 use resadeq_core::{
     compute_average_elcc, compute_marginal_elcc, dunkelflaute_multizone_preset,
     dunkelflaute_renewable_profile, evaluate_exact_copt, ieee_rts79_single_node,
-    parse_scenario_json, run_sequential_mc, AdequacySystem, DispatchScratch, ElccConfig,
-    ElccResource, ElccTarget, LoleDefinition, ResadeqError, ResadeqResult, SimulationConfig,
-    StorageUnit, TransmissionLine,
+    parse_scenario_json, AdequacySystem, DispatchScratch, ElccConfig, ElccResource, ElccTarget,
+    LoleDefinition, ResadeqError, ResadeqResult, SimulationConfig, StorageUnit, ThermalOutageModel,
+    ThermalUnit, TransmissionLine,
 };
 
 struct CliArgs {
     mode: String,
+    se: Option<String>,
     preset: String,
     input: Option<String>,
+    firm: Option<i32>,
+    block: i32,
+    battery: i32,
+    repeats: Option<usize>,
+    metal: bool,
     years: Option<usize>,
     threads: Option<usize>,
     seed: Option<u64>,
@@ -38,9 +47,15 @@ struct CliArgs {
 
 fn parse_args() -> ResadeqResult<CliArgs> {
     let mut args = CliArgs {
+        se: None,
         mode: "eval".to_string(),
         preset: "rts79".to_string(),
         input: None,
+        firm: None,
+        block: 0,
+        battery: 0,
+        repeats: None,
+        metal: false,
         years: None,
         threads: None,
         seed: None,
@@ -60,6 +75,14 @@ fn parse_args() -> ResadeqResult<CliArgs> {
     let mut i = 1usize;
     while i < raw.len() {
         match raw[i].as_str() {
+            "--se" => {
+                i += 1;
+                args.se = Some(
+                    raw.get(i)
+                        .ok_or_else(|| ResadeqError::InvalidInput("missing --se".into()))?
+                        .clone(),
+                );
+            }
             "--mode" => {
                 i += 1;
                 args.mode = raw
@@ -83,6 +106,21 @@ fn parse_args() -> ResadeqResult<CliArgs> {
                         })?
                         .clone(),
                 );
+            }
+            "--metal" => args.metal = true,
+            "--firm-mw" | "--block-mw" | "--battery-mw" | "--repeats" => {
+                let flag = &raw[i];
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .ok_or_else(|| ResadeqError::InvalidInput(format!("invalid {flag}")))?;
+                match flag.as_str() {
+                    "--firm-mw" => args.firm = Some(value),
+                    "--block-mw" => args.block = value,
+                    "--battery-mw" => args.battery = value,
+                    _ => args.repeats = Some(value as usize),
+                }
             }
             "--years" => {
                 i += 1;
@@ -218,7 +256,7 @@ fn parse_args() -> ResadeqResult<CliArgs> {
             }
             "--help" | "-h" => {
                 return Err(ResadeqError::InvalidInput(
-                    "usage: resadeq [--mode eval|copt|elcc|dispatch-check] [--preset rts79|dunkelflaute] [--input PATH] [--years N] [--threads T] [--seed S]".into(),
+                    "usage: resadeq [--mode eval|copt|elcc|dispatch-check|screen] [--preset rts79|dunkelflaute] [--input PATH] [--years N] [--threads T] [--seed S] [--firm-mw MW] [--block-mw MW] [--battery-mw MW] [--metal] [--repeats N] [--se METHOD]".into(),
                 ));
             }
             other => {
@@ -230,6 +268,31 @@ fn parse_args() -> ResadeqResult<CliArgs> {
         i += 1;
     }
 
+    if args.mode != "screen" && (args.metal || args.repeats.is_some()) {
+        return Err(ResadeqError::InvalidInput(
+            "Metal and repeats require screen mode".into(),
+        ));
+    }
+    if (args.firm.is_some() || args.block != 0 || args.battery != 0)
+        && !args.input.as_ref().is_some_and(|p| p.ends_with(".csv"))
+    {
+        return Err(ResadeqError::InvalidInput(
+            "firm, block and battery capacities require CSV input".into(),
+        ));
+    }
+    if args.block < 0 || args.battery < 0 {
+        return Err(ResadeqError::InvalidInput(
+            "negative block or battery size".into(),
+        ));
+    }
+    if args.mode == "screen" && args.lole_def == Some(LoleDefinition::DailyPeakHour) {
+        return Err(ResadeqError::InvalidInput(
+            "screen uses any-hour LOLE".into(),
+        ));
+    }
+    if args.se.is_some() && args.mode != "eval" {
+        return Err(ResadeqError::InvalidInput("--se requires eval".into()));
+    }
     Ok(args)
 }
 
@@ -237,7 +300,44 @@ fn load_system_and_cfg(args: &CliArgs) -> ResadeqResult<(AdequacySystem, Simulat
     let (sys, mut cfg) = if let Some(path) = &args.input {
         let txt = fs::read_to_string(path)
             .map_err(|e| ResadeqError::IoError(format!("failed reading '{path}': {e}")))?;
-        parse_scenario_json(&txt)?
+        if path.ends_with(".csv") {
+            let firm = args
+                .firm
+                .ok_or_else(|| ResadeqError::InvalidInput("CSV requires --firm-mw".into()))?;
+            let mut sys = Trace::parse(&txt)?.system(f64::from(firm));
+            if args.block > 0 {
+                // Calibrate continuous rates to the screen's hourly transition matrix.
+                let rate = -(-17_f64 / 512.).ln_1p();
+                sys.thermal_units.push(ThermalUnit {
+                    id: "block".into(),
+                    zone_idx: 0,
+                    capacity_mw: args.block.into(),
+                    outage_model: ThermalOutageModel::two_state_eford(
+                        1. / 17.,
+                        17. / (16. * rate),
+                    )?,
+                });
+            }
+            if args.battery > 0 {
+                let power = f64::from(args.battery);
+                sys.storage_units.push(StorageUnit {
+                    id: "battery".into(),
+                    zone_idx: 0,
+                    charge_power_mw: power,
+                    discharge_power_mw: power,
+                    energy_max_mwh: 4. * power,
+                    energy_min_mwh: 0.,
+                    initial_energy_mwh: 4. * power,
+                    charge_eff: 1.,
+                    discharge_eff: 1.,
+                    self_discharge_per_h: 0.,
+                    discharge_cost_per_mwh: 0.002,
+                });
+            }
+            (sys, SimulationConfig::default())
+        } else {
+            parse_scenario_json(&txt)?
+        }
     } else {
         let sys = match args.preset.as_str() {
             "rts79" => ieee_rts79_single_node()?,
@@ -272,9 +372,29 @@ fn fmt_f64_vec(vals: &[f64]) -> String {
 
 fn run_eval(args: &CliArgs) -> ResadeqResult<String> {
     let (sys, cfg) = load_system_and_cfg(args)?;
-    let m = run_sequential_mc(&sys, &cfg)?;
+    let method = args.se.as_deref().unwrap_or("sample");
+    let invalid = || {
+        ResadeqError::InvalidInput(
+            "expected sample, hc0..hc3, crv1..crv3, hac:L or bootstrap:B".into(),
+        )
+    };
+    let se = match method {
+        "sample" | "hc1" | "hc2" | "crv1" | "crv2" => StandardError::Sample,
+        "hc0" => StandardError::Hc0,
+        "hc3" | "crv3" => StandardError::Hc3,
+        _ => {
+            let (kind, n) = method.split_once(':').ok_or_else(invalid)?;
+            let n = n.parse().map_err(|_| invalid())?;
+            match kind {
+                "hac" => StandardError::Hac(n),
+                "bootstrap" => StandardError::Bootstrap(n),
+                _ => return Err(invalid()),
+            }
+        }
+    };
+    let m = run_with_uncertainty(&sys, &cfg, se)?;
     Ok(format!(
-        "{{\n  \"mode\": \"eval\",\n  \"n_years\": {},\n  \"n_threads\": {},\n  \"lole_days_per_yr\": {},\n  \"lole_se\": {},\n  \"lole_daily_any_hour\": {},\n  \"lole_daily_peak_hour\": {},\n  \"lolh_hours_per_yr\": {},\n  \"lolh_se\": {},\n  \"eue_mwh_per_yr\": {},\n  \"eue_se\": {},\n  \"neue_ppm\": {},\n  \"eue_cvar95_mwh\": {},\n  \"curtailed_mwh_per_yr\": {},\n  \"max_hourly_shortfall_mw\": {},\n  \"cluster_outage_hours_per_yr\": {},\n  \"zone_eue_mwh_per_yr\": {},\n  \"zone_lolh_hours_per_yr\": {},\n  \"min_storage_soc_mwh\": {},\n  \"min_hydro_soc_mwh\": {}\n}}",
+        "{{\n  \"mode\": \"eval\",\n  \"se_method\": \"{method}\",\n  \"n_years\": {},\n  \"n_threads\": {},\n  \"lole_days_per_yr\": {},\n  \"lole_se\": {},\n  \"lole_daily_any_hour\": {},\n  \"lole_daily_peak_hour\": {},\n  \"lolh_hours_per_yr\": {},\n  \"lolh_se\": {},\n  \"eue_mwh_per_yr\": {},\n  \"eue_se\": {},\n  \"neue_ppm\": {},\n  \"eue_cvar95_mwh\": {},\n  \"curtailed_mwh_per_yr\": {},\n  \"max_hourly_shortfall_mw\": {},\n  \"cluster_outage_hours_per_yr\": {},\n  \"zone_eue_mwh_per_yr\": {},\n  \"zone_lolh_hours_per_yr\": {},\n  \"min_storage_soc_mwh\": {},\n  \"min_hydro_soc_mwh\": {}\n}}",
         m.n_years,
         m.n_threads,
         fmt_f64(m.lole_days_per_yr),
@@ -344,7 +464,35 @@ fn run_elcc(args: &CliArgs) -> ResadeqResult<String> {
         max_iters: 35,
     };
 
+    if !args.nameplate_mw.is_finite() || args.nameplate_mw <= 0.0 {
+        return Err(ResadeqError::InvalidInput(
+            "nameplate must be finite and positive".into(),
+        ));
+    }
     let resource = match args.resource.as_str() {
+        "wind" | "solar" if args.input.as_ref().is_some_and(|p| p.ends_with(".csv")) => {
+            let trace = Trace::parse(
+                &fs::read_to_string(args.input.as_deref().unwrap_or_default())
+                    .map_err(|e| ResadeqError::IoError(e.to_string()))?,
+            )?;
+            let mut hourly_mw = if args.resource == "wind" {
+                trace.wind
+            } else {
+                trace.solar
+            };
+            let peak = hourly_mw.iter().copied().fold(0., f64::max);
+            if peak <= 0. {
+                return Err(ResadeqError::InvalidInput("zero output profile".into()));
+            }
+            for x in &mut hourly_mw {
+                *x = (*x / peak) * args.nameplate_mw;
+            }
+            ElccResource::RenewableProfile {
+                zone_idx: 0,
+                nameplate_mw: args.nameplate_mw,
+                hourly_mw,
+            }
+        }
         "wind" => ElccResource::RenewableProfile {
             zone_idx: 0,
             nameplate_mw: args.nameplate_mw,
@@ -515,6 +663,7 @@ fn run_dispatch_check(args: &CliArgs) -> ResadeqResult<String> {
 
 fn dispatch(args: &CliArgs) -> ResadeqResult<String> {
     match args.mode.as_str() {
+        "screen" => screen::run(args),
         "eval" => run_eval(args),
         "copt" => run_copt(args),
         "elcc" => run_elcc(args),

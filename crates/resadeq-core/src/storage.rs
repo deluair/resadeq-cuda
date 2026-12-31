@@ -99,10 +99,14 @@ impl StorageUnit {
         Ok(())
     }
 
+    fn retained(&self, soc: f64) -> f64 {
+        (soc * (1. - self.self_discharge_per_h)).max(self.energy_min_mwh)
+    }
+
     /// Maximum grid-side discharge power (MW) available this hour from `soc_mwh`.
     #[inline]
     pub fn max_discharge_mw(&self, soc_mwh: f64) -> f64 {
-        let avail_energy = (soc_mwh - self.energy_min_mwh).max(0.0);
+        let avail_energy = (self.retained(soc_mwh) - self.energy_min_mwh).max(0.0);
         self.discharge_power_mw
             .min(avail_energy * self.discharge_eff)
     }
@@ -110,14 +114,14 @@ impl StorageUnit {
     /// Maximum grid-side charge power (MW) absorbable this hour from `soc_mwh`.
     #[inline]
     pub fn max_charge_mw(&self, soc_mwh: f64) -> f64 {
-        let headroom = (self.energy_max_mwh - soc_mwh).max(0.0);
+        let headroom = (self.energy_max_mwh - self.retained(soc_mwh)).max(0.0);
         self.charge_power_mw.min(headroom / self.charge_eff)
     }
 
     /// Updates SoC after charging `charge_mw` and discharging `discharge_mw` during 1 hour.
     #[inline]
     pub fn step_soc(&self, soc_mwh: f64, charge_mw: f64, discharge_mw: f64) -> f64 {
-        let retained = soc_mwh * (1.0 - self.self_discharge_per_h);
+        let retained = self.retained(soc_mwh);
         let next = retained + charge_mw * self.charge_eff - discharge_mw / self.discharge_eff;
         next.clamp(self.energy_min_mwh, self.energy_max_mwh)
     }

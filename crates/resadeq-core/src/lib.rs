@@ -15,9 +15,11 @@ pub mod network;
 pub mod presets;
 pub mod rng;
 pub mod scenario_io;
+pub mod screen;
 pub mod sim;
 pub mod storage;
 pub mod thermal;
+pub mod trace;
 
 pub use copt::{evaluate_exact_copt, CoptMetrics};
 pub use elcc::{

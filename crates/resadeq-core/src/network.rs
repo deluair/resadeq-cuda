@@ -86,6 +86,47 @@ struct FlowEdge {
     cost: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VarKind {
+    Curtail(usize),
+    Unserved(usize),
+    HydroDis(usize),
+    BessDis(usize),
+    BessCh(usize),
+    Line(usize),
+}
+
+#[derive(Debug, Clone)]
+struct Simplex {
+    // Variable, upper bound, pricing cost, true cost.
+    vars: Vec<(VarKind, f64, f64, f64)>,
+    a: Vec<Vec<f64>>,
+    x: Vec<f64>,
+    at_upper: Vec<bool>,
+    is_basic: Vec<bool>,
+    basis: Vec<usize>,
+    b_mat: Vec<f64>,
+    pi: Vec<f64>,
+    d: Vec<f64>,
+}
+
+impl Simplex {
+    fn new(z: usize, lines: usize) -> Self {
+        let n = 5 * z + lines;
+        Self {
+            vars: Vec::with_capacity(n),
+            a: vec![vec![0.; z]; n],
+            x: vec![0.; n],
+            at_upper: vec![false; n],
+            is_basic: vec![false; n],
+            basis: vec![0; z],
+            b_mat: vec![0.; z * z],
+            pi: vec![0.; z],
+            d: vec![0.; z],
+        }
+    }
+}
+
 /// Reusable scratch buffers for zero-allocation-per-hour multi-area dispatch.
 #[derive(Debug, Clone)]
 pub struct DispatchScratch {
@@ -117,6 +158,9 @@ pub struct DispatchScratch {
     hydro_edge_idx: Vec<(usize, usize)>,
     bess_dis_edge_idx: Vec<(usize, usize)>,
     line_edge_idx: Vec<(usize, usize)>,
+    gen_edge_idx: Vec<(usize, usize)>,
+    scratch: Vec<f64>,
+    simplex: Option<Simplex>,
     rem_gen: Vec<f64>,
     rem_line_cap: Vec<f64>,
 }
@@ -147,6 +191,9 @@ impl DispatchScratch {
             hydro_edge_idx: vec![(0, 0); n_zones],
             bess_dis_edge_idx: vec![(0, 0); n_zones],
             line_edge_idx: vec![(0, 0); lines.len()],
+            gen_edge_idx: vec![(0, 0); n_zones],
+            scratch: vec![0.; n_zones],
+            simplex: has_losses.then(|| Simplex::new(n_zones, lines.len())),
             rem_gen: vec![0.0; n_zones],
             rem_line_cap: vec![0.0; lines.len()],
         }
@@ -285,6 +332,29 @@ impl DispatchScratch {
         lines: &[TransmissionLine],
     ) -> ResadeqResult<f64> {
         let z_cnt = self.n_zones;
+        if z_cnt == 0
+            || [
+                gen_mw,
+                load_mw,
+                voll_per_mwh,
+                hydro_dis_max_mw,
+                hydro_cost,
+                bess_dis_max_mw,
+                bess_dis_cost,
+                bess_ch_max_mw,
+            ]
+            .iter()
+            .any(|v| v.len() != z_cnt)
+            || lines.len() != self.line_flows_mw.len()
+            || lines
+                .iter()
+                .any(|l| l.from_zone >= z_cnt || l.to_zone >= z_cnt)
+            || self.has_losses != lines.iter().any(|l| l.loss_rate > 1e-12)
+        {
+            return Err(ResadeqError::InvalidInput(
+                "dispatch topology or zone dimensions mismatch".into(),
+            ));
+        }
         self.unserved_mw.fill(0.0);
         self.curtailed_mw.fill(0.0);
         self.hydro_dispatched_mw.fill(0.0);
@@ -312,23 +382,33 @@ impl DispatchScratch {
                 return Ok(0.0);
             }
             let mut deficit = l - g;
+            let hydro = if hydro_cost[0] <= voll_per_mwh[0] {
+                hydro_dis_max_mw[0]
+            } else {
+                0.
+            };
+            let battery = if bess_dis_cost[0] <= voll_per_mwh[0] {
+                bess_dis_max_mw[0]
+            } else {
+                0.
+            };
             // Use cheaper of hydro vs battery discharge first.
             let mut cost = 0.0;
             if hydro_cost[0] <= bess_dis_cost[0] {
-                let h_use = deficit.min(hydro_dis_max_mw[0]);
+                let h_use = deficit.min(hydro);
                 self.hydro_dispatched_mw[0] = h_use;
                 cost += h_use * hydro_cost[0];
                 deficit -= h_use;
-                let b_use = deficit.min(bess_dis_max_mw[0]);
+                let b_use = deficit.min(battery);
                 self.battery_discharged_mw[0] = b_use;
                 cost += b_use * bess_dis_cost[0];
                 deficit -= b_use;
             } else {
-                let b_use = deficit.min(bess_dis_max_mw[0]);
+                let b_use = deficit.min(battery);
                 self.battery_discharged_mw[0] = b_use;
                 cost += b_use * bess_dis_cost[0];
                 deficit -= b_use;
-                let h_use = deficit.min(hydro_dis_max_mw[0]);
+                let h_use = deficit.min(hydro);
                 self.hydro_dispatched_mw[0] = h_use;
                 cost += h_use * hydro_cost[0];
                 deficit -= h_use;
@@ -384,14 +464,13 @@ impl DispatchScratch {
         self.clear_graph();
 
         let mut total_load = 0.0;
-        let mut gen_edge_idx = vec![(0usize, 0usize); z_cnt];
         for z in 0..z_cnt {
             let l = self.eff_load[z];
             total_load += l;
             if self.eff_gen[z] > 0.0 {
-                gen_edge_idx[z] = self.add_edge(source, z, self.eff_gen[z], 0.0);
+                self.gen_edge_idx[z] = self.add_edge(source, z, self.eff_gen[z], 0.0);
             } else {
-                gen_edge_idx[z] = (usize::MAX, 0);
+                self.gen_edge_idx[z] = (usize::MAX, 0);
             }
             if hydro_dis_max_mw[z] > 0.0 {
                 let h_price = hydro_cost[z].max(5e-6);
@@ -431,8 +510,8 @@ impl DispatchScratch {
         let mut total_ch_cap = 0.0;
         let mut total_cost = 0.0;
         for z in 0..z_cnt {
-            let used_gen = if gen_edge_idx[z].0 != usize::MAX {
-                let (u, ei) = gen_edge_idx[z];
+            let used_gen = if self.gen_edge_idx[z].0 != usize::MAX {
+                let (u, ei) = self.gen_edge_idx[z];
                 self.adj[u][ei].flow.max(0.0)
             } else {
                 0.0
@@ -479,10 +558,9 @@ impl DispatchScratch {
         // then over residual tie-line capacity) at minimum wheeling cost; remainder is curtailed.
         if total_rem_gen > 1e-11 && total_ch_cap > 1e-11 {
             // First absorb local surplus in each zone before cross-zone wheeling.
-            let mut rem_ch_cap = vec![0.0; z_cnt];
             let mut rem_surplus = 0.0;
             let mut rem_ch = 0.0;
-            for (z, rem_cap) in rem_ch_cap.iter_mut().enumerate().take(z_cnt) {
+            for (z, rem_cap) in self.scratch.iter_mut().enumerate().take(z_cnt) {
                 let eff_ch_max = if self.battery_discharged_mw[z] <= 1e-11 {
                     bess_ch_max_mw[z]
                 } else {
@@ -498,7 +576,8 @@ impl DispatchScratch {
 
             if rem_surplus > 1e-11 && rem_ch > 1e-11 {
                 self.clear_graph();
-                for (z, &rem_c) in rem_ch_cap.iter().enumerate().take(z_cnt) {
+                for z in 0..z_cnt {
+                    let rem_c = self.scratch[z];
                     if self.rem_gen[z] > 1e-11 {
                         self.add_edge(source, z, self.rem_gen[z], 0.0);
                     }
@@ -544,7 +623,8 @@ impl DispatchScratch {
 
         // Compute exact zonal curtailment from flow balance:
         // eff_gen_z + hydro_dis_z + bess_dis_z + unserved_z + imports_z = eff_load_z + bess_ch_z + exports_z + curtailed_z
-        let mut net_imports = vec![0.0; z_cnt];
+        let net_imports = &mut self.scratch;
+        net_imports.fill(0.);
         for (idx, line) in lines.iter().enumerate() {
             let f = self.line_flows_mw[idx];
             net_imports[line.from_zone] -= f;
@@ -577,54 +657,47 @@ impl DispatchScratch {
         lines: &[TransmissionLine],
     ) -> ResadeqResult<f64> {
         let z_cnt = self.n_zones;
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum VarKind {
-            Curtail(usize),
-            Unserved(usize),
-            HydroDis(usize),
-            BessDis(usize),
-            BessCh(usize),
-            Line(usize),
-        }
-
-        // `(kind, upper_bound, pricing_cost, true_cost)`
-        let mut vars: Vec<(VarKind, f64, f64, f64)> = Vec::with_capacity(z_cnt * 5 + lines.len());
-        let mut curt_var = vec![0usize; z_cnt];
-        let mut unserv_var = vec![0usize; z_cnt];
-        let mut hydro_var = vec![0usize; z_cnt];
-        let mut bdis_var = vec![0usize; z_cnt];
-        let mut bch_var = vec![0usize; z_cnt];
-        let mut line_var = vec![0usize; lines.len()];
-
+        let Simplex {
+            vars,
+            a,
+            x,
+            at_upper,
+            is_basic,
+            basis,
+            b_mat,
+            pi,
+            d,
+        } = self
+            .simplex
+            .as_mut()
+            .ok_or_else(|| ResadeqError::InvalidInput("missing lossy dispatch workspace".into()))?;
+        vars.clear();
+        x.fill(0.);
+        at_upper.fill(false);
+        is_basic.fill(false);
         for z in 0..z_cnt {
-            curt_var[z] = vars.len();
             vars.push((VarKind::Curtail(z), self.eff_gen[z], 0.0, 0.0));
-            unserv_var[z] = vars.len();
             vars.push((
                 VarKind::Unserved(z),
                 self.eff_load[z],
                 voll_per_mwh[z],
                 voll_per_mwh[z],
             ));
-            hydro_var[z] = vars.len();
             vars.push((
                 VarKind::HydroDis(z),
                 hydro_dis_max_mw[z].max(0.0),
                 hydro_cost[z].max(5e-6),
                 hydro_cost[z],
             ));
-            bdis_var[z] = vars.len();
             vars.push((
                 VarKind::BessDis(z),
                 bess_dis_max_mw[z].max(0.0),
                 bess_dis_cost[z].max(1e-5),
                 bess_dis_cost[z],
             ));
-            bch_var[z] = vars.len();
             vars.push((VarKind::BessCh(z), bess_ch_max_mw[z].max(0.0), -1e-6, 0.0));
         }
         for (idx, line) in lines.iter().enumerate() {
-            line_var[idx] = vars.len();
             vars.push((
                 VarKind::Line(idx),
                 line.atc_mw.max(0.0),
@@ -633,8 +706,6 @@ impl DispatchScratch {
             ));
         }
 
-        let n_vars = vars.len();
-        let mut a = vec![vec![0.0; z_cnt]; n_vars];
         for (j, &(kind, _, _, _)) in vars.iter().enumerate() {
             match kind {
                 VarKind::Curtail(z) => a[j][z] = -1.0,
@@ -643,6 +714,7 @@ impl DispatchScratch {
                 VarKind::BessDis(z) => a[j][z] = 1.0,
                 VarKind::BessCh(z) => a[j][z] = -1.0,
                 VarKind::Line(e) => {
+                    a[j].fill(0.);
                     let l = &lines[e];
                     a[j][l.from_zone] = -1.0;
                     a[j][l.to_zone] = 1.0 - l.loss_rate;
@@ -650,40 +722,35 @@ impl DispatchScratch {
             }
         }
 
-        let mut x = vec![0.0; n_vars];
-        let mut at_upper = vec![false; n_vars];
-        let mut is_basic = vec![false; n_vars];
-        let mut basis = vec![0usize; z_cnt];
-
-        for z in 0..z_cnt {
+        for (z, slot) in basis.iter_mut().enumerate() {
             let rhs = self.eff_load[z] - self.eff_gen[z];
             if rhs >= 0.0 {
-                let bv = unserv_var[z];
-                basis[z] = bv;
+                let bv = 5 * z + 1;
+                *slot = bv;
                 is_basic[bv] = true;
                 x[bv] = rhs;
             } else {
-                let bv = curt_var[z];
-                basis[z] = bv;
+                let bv = 5 * z;
+                *slot = bv;
                 is_basic[bv] = true;
                 x[bv] = -rhs;
             }
         }
 
         // Bounded-variable revised simplex loop.
-        let mut b_mat = vec![0.0; z_cnt * z_cnt];
-        let mut pi = vec![0.0; z_cnt];
-        let mut d = vec![0.0; z_cnt];
+        let mut converged = false;
         const TOL: f64 = 1e-11;
 
         for _iter in 0..5000 {
             for r in 0..z_cnt {
                 for c in 0..z_cnt {
-                    b_mat[r * z_cnt + c] = a[basis[c]][r];
+                    b_mat[c * z_cnt + r] = a[basis[c]][r];
                 }
             }
-            let c_b: Vec<f64> = basis.iter().map(|&j| vars[j].2).collect();
-            solve_linear_transpose(z_cnt, &b_mat, &c_b, &mut pi)?;
+            for (cost, &idx) in pi.iter_mut().zip(basis.iter()) {
+                *cost = vars[idx].2;
+            }
+            solve_linear(z_cnt, b_mat, pi)?;
 
             let mut enter: Option<(usize, f64, bool)> = None;
             let mut best_improve = TOL;
@@ -706,10 +773,17 @@ impl DispatchScratch {
             }
 
             let Some((e_idx, _rc, from_lower)) = enter else {
+                converged = true;
                 break;
             };
 
-            solve_linear(z_cnt, &b_mat, &a[e_idx], &mut d)?;
+            for r in 0..z_cnt {
+                for c in 0..z_cnt {
+                    b_mat[r * z_cnt + c] = a[basis[c]][r];
+                }
+            }
+            d.copy_from_slice(&a[e_idx]);
+            solve_linear(z_cnt, b_mat, d)?;
 
             let dir = if from_lower { 1.0 } else { -1.0 };
             let ub_e = vars[e_idx].1;
@@ -758,6 +832,11 @@ impl DispatchScratch {
             }
         }
 
+        if !converged {
+            return Err(ResadeqError::NumericalError(
+                "lossy dispatch iteration limit reached".into(),
+            ));
+        }
         let mut total_cost = 0.0;
         for (j, &(kind, _, _, true_cost)) in vars.iter().enumerate() {
             let val = x[j].max(0.0);
@@ -787,9 +866,7 @@ impl DispatchScratch {
     }
 }
 
-fn solve_linear(n: usize, mat: &[f64], rhs: &[f64], out: &mut [f64]) -> ResadeqResult<()> {
-    let mut a = mat.to_vec();
-    let mut b = rhs.to_vec();
+fn solve_linear(n: usize, a: &mut [f64], b: &mut [f64]) -> ResadeqResult<()> {
     for col in 0..n {
         let mut piv = col;
         let mut best = a[col * n + col].abs();
@@ -824,24 +901,9 @@ fn solve_linear(n: usize, mat: &[f64], rhs: &[f64], out: &mut [f64]) -> ResadeqR
     for r in (0..n).rev() {
         let mut s = b[r];
         for c in (r + 1)..n {
-            s -= a[r * n + c] * out[c];
+            s -= a[r * n + c] * b[c];
         }
-        out[r] = s / a[r * n + r];
+        b[r] = s / a[r * n + r];
     }
     Ok(())
-}
-
-fn solve_linear_transpose(
-    n: usize,
-    mat: &[f64],
-    rhs: &[f64],
-    out: &mut [f64],
-) -> ResadeqResult<()> {
-    let mut tr = vec![0.0; n * n];
-    for r in 0..n {
-        for c in 0..n {
-            tr[c * n + r] = mat[r * n + c];
-        }
-    }
-    solve_linear(n, &tr, rhs, out)
 }

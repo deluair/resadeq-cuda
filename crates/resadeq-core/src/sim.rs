@@ -8,6 +8,7 @@ use crate::rng::YearRng;
 
 #[derive(Debug, Clone)]
 struct YearSummary {
+    demand_mwh: f64,
     lole_any_days: f64,
     lole_peak_days: f64,
     lolh_hours: f64,
@@ -26,6 +27,80 @@ pub fn run_sequential_mc(
     system: &AdequacySystem,
     config: &SimulationConfig,
 ) -> ResadeqResult<ReliabilityMetrics> {
+    run_with_uncertainty(system, config, StandardError::Sample)
+}
+
+/// Standard errors for an intercept-only mean of annual observations.
+/// With one observation per independent year each cluster is a singleton.
+#[derive(Clone, Copy, Debug)]
+pub enum StandardError {
+    /// Sample standard deviation divided by sqrt(n), also HC1, HC2, CRV1 and CRV2.
+    Sample,
+    /// Unadjusted sandwich estimate.
+    Hc0,
+    /// Squared leverage correction, also singleton CRV3.
+    Hc3,
+    /// Bartlett kernel on annual scores with specified maximum lag.
+    Hac(usize),
+    /// Deterministic resampling of entire years with replacement.
+    Bootstrap(usize),
+}
+
+impl StandardError {
+    fn estimate(self, values: &[f64], mean: f64, seed: u64) -> f64 {
+        let n = values.len();
+        if n < 2 {
+            return 0.;
+        }
+        let count = n as f64;
+        let ss = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>();
+        match self {
+            Self::Sample => (ss / (count * (count - 1.))).sqrt(),
+            Self::Hc0 => ss.sqrt() / count,
+            Self::Hc3 => ss.sqrt() / (count - 1.),
+            Self::Hac(lags) => {
+                let mut variance = ss;
+                for lag in 1..=lags {
+                    let cross = values[lag..]
+                        .iter()
+                        .zip(values)
+                        .map(|(a, b)| (a - mean) * (b - mean))
+                        .sum::<f64>();
+                    variance += 2. * (1. - lag as f64 / (lags + 1) as f64) * cross;
+                }
+                variance.max(0.).sqrt() / count
+            }
+            Self::Bootstrap(reps) => {
+                let mut rng = YearRng::from_counter(seed, 0, 3);
+                let (mut avg, mut m2) = (0., 0.);
+                for i in 1..=reps {
+                    let sample = (0..n)
+                        .map(|_| values[(rng.next_u64() % n as u64) as usize] - mean)
+                        .sum::<f64>()
+                        / count;
+                    let diff = sample - avg;
+                    avg += diff / i as f64;
+                    m2 += diff * (sample - avg);
+                }
+                (m2 / (reps - 1) as f64).sqrt()
+            }
+        }
+    }
+}
+
+/// Simulate with a chosen sampling-error estimator for LOLE, LOLH and EUE.
+pub fn run_with_uncertainty(
+    system: &AdequacySystem,
+    config: &SimulationConfig,
+    se: StandardError,
+) -> ResadeqResult<ReliabilityMetrics> {
+    if matches!(se,StandardError::Hac(l) if l>=config.n_years)
+        || matches!(se, StandardError::Bootstrap(0 | 1))
+    {
+        return Err(crate::ResadeqError::InvalidInput(
+            "HAC lag must be below years and bootstrap needs at least two draws".into(),
+        ));
+    }
     system.validate()?;
     config.validate()?;
 
@@ -35,7 +110,7 @@ pub fn run_sequential_mc(
     let n_threads = if config.n_threads == 0 {
         avail_threads.min(config.n_years)
     } else {
-        config.n_threads.min(config.n_years)
+        config.n_threads.min(config.n_years).min(avail_threads)
     }
     .max(1);
 
@@ -78,15 +153,14 @@ pub fn run_sequential_mc(
     let n_hydro = system.hydro_units.len();
     let ny = config.n_years as f64;
 
+    let mut sum_demand = 0.;
+    let mut all_lole = Vec::with_capacity(config.n_years);
+    let mut all_lolh = Vec::with_capacity(config.n_years);
     let mut all_eue = Vec::with_capacity(config.n_years);
     let mut sum_lole_any = 0.0;
-    let mut sum_lole_any_sq = 0.0;
     let mut sum_lole_peak = 0.0;
-    let mut sum_lole_peak_sq = 0.0;
     let mut sum_lolh = 0.0;
-    let mut sum_lolh_sq = 0.0;
     let mut sum_eue = 0.0;
-    let mut sum_eue_sq = 0.0;
     let mut sum_curtail = 0.0;
     let mut sum_cluster_out = 0.0;
     let mut max_shortfall = 0.0_f64;
@@ -98,13 +172,15 @@ pub fn run_sequential_mc(
     for chunk in chunk_results {
         for ys in chunk {
             sum_lole_any += ys.lole_any_days;
-            sum_lole_any_sq += ys.lole_any_days * ys.lole_any_days;
             sum_lole_peak += ys.lole_peak_days;
-            sum_lole_peak_sq += ys.lole_peak_days * ys.lole_peak_days;
             sum_lolh += ys.lolh_hours;
-            sum_lolh_sq += ys.lolh_hours * ys.lolh_hours;
             sum_eue += ys.eue_mwh;
-            sum_eue_sq += ys.eue_mwh * ys.eue_mwh;
+            sum_demand += ys.demand_mwh;
+            all_lole.push(match config.lole_definition {
+                LoleDefinition::DailyAnyHour => ys.lole_any_days,
+                LoleDefinition::DailyPeakHour => ys.lole_peak_days,
+            });
+            all_lolh.push(ys.lolh_hours);
             all_eue.push(ys.eue_mwh);
             sum_curtail += ys.curtailed_mwh;
             sum_cluster_out += ys.cluster_outage_hours;
@@ -140,31 +216,21 @@ pub fn run_sequential_mc(
     let lolh = sum_lolh / ny;
     let eue = sum_eue / ny;
 
-    let sample_se = |sum: f64, sum_sq: f64| -> f64 {
-        if config.n_years < 2 {
-            return 0.0;
-        }
-        let mean = sum / ny;
-        let var = ((sum_sq / ny) - mean * mean).max(0.0) * (ny / (ny - 1.0));
-        (var / ny).sqrt()
+    let lole_days_per_yr = match config.lole_definition {
+        LoleDefinition::DailyAnyHour => lole_any,
+        LoleDefinition::DailyPeakHour => lole_peak,
     };
+    let lole_se = se.estimate(&all_lole, lole_days_per_yr, config.seed);
+    let lolh_se = se.estimate(&all_lolh, lolh, config.seed);
+    let eue_se = se.estimate(&all_eue, eue, config.seed);
 
-    let (lole_days_per_yr, lole_se) = match config.lole_definition {
-        LoleDefinition::DailyAnyHour => (lole_any, sample_se(sum_lole_any, sum_lole_any_sq)),
-        LoleDefinition::DailyPeakHour => (lole_peak, sample_se(sum_lole_peak, sum_lole_peak_sq)),
-    };
-
-    // CVaR 95% of annual EUE.
-    all_eue.sort_by(|a, b| a.total_cmp(b));
-    let tail_start = ((0.95 * ny).floor() as usize).min(config.n_years.saturating_sub(1));
-    let tail_slice = &all_eue[tail_start..];
-    let eue_cvar95_mwh = if tail_slice.is_empty() {
-        eue
-    } else {
-        tail_slice.iter().sum::<f64>() / (tail_slice.len() as f64)
-    };
-
-    let ann_demand = system.base_annual_energy_mwh();
+    // Average exactly 5% of the probability mass, splitting the boundary year.
+    all_eue.sort_unstable_by(|a, b| b.total_cmp(a));
+    let whole = config.n_years / 20;
+    let fraction = (config.n_years % 20) as f64 / 20.;
+    let eue_cvar95_mwh =
+        (all_eue[..whole].iter().sum::<f64>() + fraction * all_eue[whole]) / (ny / 20.);
+    let ann_demand = sum_demand / ny;
     let neue_ppm = if ann_demand > 0.0 {
         (eue / ann_demand) * 1_000_000.0
     } else {
@@ -182,9 +248,9 @@ pub fn run_sequential_mc(
         lole_daily_any_hour: lole_any,
         lole_daily_peak_hour: lole_peak,
         lolh_hours_per_yr: lolh,
-        lolh_se: sample_se(sum_lolh, sum_lolh_sq),
+        lolh_se,
         eue_mwh_per_yr: eue,
-        eue_se: sample_se(sum_eue, sum_eue_sq),
+        eue_se,
         neue_ppm,
         eue_cvar95_mwh,
         curtailed_mwh_per_yr: sum_curtail / ny,
@@ -376,6 +442,7 @@ impl WorkerBuffers {
         self.zone_eue.fill(0.0);
         self.zone_lolh.fill(0.0);
 
+        let mut demand_mwh = 0.;
         let mut lolh_hours = 0.0;
         let mut eue_mwh = 0.0;
         let mut curtailed_mwh = 0.0;
@@ -396,18 +463,16 @@ impl WorkerBuffers {
                 self.unit_fail_mult.fill(1.0);
                 self.unit_cap_cap.fill(1.0);
                 for (c_idx, cl) in system.failure_clusters.iter().enumerate() {
-                    let base_temp = if let Some(wy) = wy_opt {
-                        wy.temperature_c
-                            .as_ref()
-                            .map(|t| t[cl.zone_idx][h])
-                            .unwrap_or(15.0)
-                    } else {
-                        system.zones[cl.zone_idx]
-                            .temperature_c
-                            .as_ref()
-                            .map(|t| t[h])
-                            .unwrap_or(15.0)
-                    };
+                    let base_temp = wy_opt
+                        .and_then(|wy| wy.temperature_c.as_ref())
+                        .map(|t| t[cl.zone_idx][h])
+                        .or_else(|| {
+                            system.zones[cl.zone_idx]
+                                .temperature_c
+                                .as_ref()
+                                .map(|t| t[h])
+                        })
+                        .unwrap_or(15.);
                     let temp_c = base_temp + temp_shift;
                     let (sev, p_rec) = cl.hourly_rates(temp_c);
                     let active = if self.cluster_active[c_idx] {
@@ -448,6 +513,7 @@ impl WorkerBuffers {
                 self.gen_mw[z] =
                     ren + system.zones[z].firm_capacity_mw + self.noncluster_thermal_mw[z][h];
                 self.load_mw[z] = ld * load_scale;
+                demand_mwh += self.load_mw[z];
             }
 
             if self.has_clusters {
@@ -577,19 +643,17 @@ impl WorkerBuffers {
                 hour_net_load +=
                     (self.load_mw[z] - ren - system.zones[z].firm_capacity_mw).max(0.0);
                 curtailed_mwh += self.dispatch.curtailed_mw[z];
+                self.zone_eue[z] += u;
                 if u > lol_eps {
-                    self.zone_eue[z] += u;
                     self.zone_lolh[z] += 1.0;
                 }
             }
 
+            eue_mwh += hour_unserved;
+            max_shortfall_mw = max_shortfall_mw.max(hour_unserved);
             if hour_unserved > lol_eps {
                 lolh_hours += 1.0;
-                eue_mwh += hour_unserved;
                 day_has_lol = true;
-                if hour_unserved > max_shortfall_mw {
-                    max_shortfall_mw = hour_unserved;
-                }
             }
 
             if hour_net_load > day_peak_load {
@@ -611,6 +675,7 @@ impl WorkerBuffers {
         }
 
         Ok(YearSummary {
+            demand_mwh,
             lole_any_days,
             lole_peak_days,
             lolh_hours,

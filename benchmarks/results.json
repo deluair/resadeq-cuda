@@ -1,0 +1,44 @@
+{
+  "repo": "resadeq-cuda",
+  "crate": "resadeq",
+  "domain": "energy",
+  "measured_at_utc": "2026-12-31T01:40:18Z",
+  "primary_host": "m5",
+  "workload": "IEEE RTS-79 32-unit sequential chronological Monte Carlo, 10,000 synthetic years x 8,760 hours (87.6M unit-hours x 32)",
+  "engines": {
+    "rust_m5": {
+      "median_ms": 858.739,
+      "scale_ms_median": 858.739,
+      "peak_rss_mib": 4.828,
+      "execution": "multi-threaded std::thread::scope (10 threads)"
+    },
+    "rust_1t_m5": {
+      "median_ms": 5164.9071,
+      "scale_ms_median": 5164.9071,
+      "peak_rss_mib": 3.82,
+      "execution": "single-threaded Rust (--threads 1)"
+    },
+    "python_m5": {
+      "median_ms": 56451.7395,
+      "scale_ms_median": 56451.7395,
+      "peak_rss_mib": 98.344,
+      "execution": "vectorized NumPy (batch=200 years)"
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 65.738,
+    "rust_1t_vs_python": 10.93,
+    "rust_mt_vs_1t": 6.015
+  },
+  "parity": {
+    "max_abs_diff": 4.256e-11,
+    "dispatch_vs_scipy_linprog_max_abs_diff": 4.256e-11,
+    "copt_100k_lole_abs_diff": 0.003168,
+    "copt_100k_lolh_rel_diff": 0.0004414,
+    "copt_100k_eue_rel_diff": 0.0009674,
+    "thread_invariance_abs_diff": 0.0,
+    "elcc_marginal_fraction": 0.210198,
+    "elcc_match_err": 0.0,
+    "rts79_vs_numpy_lolh_rel_diff": 0.006826
+  }
+}

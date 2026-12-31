@@ -1,0 +1,16 @@
+[package]
+name = "resadeq-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CLI runner for resadeq-core sequential Monte Carlo resource adequacy, COPT, multi-area dispatch, and ELCC accreditation"
+
+[[bin]]
+name = "resadeq"
+path = "src/main.rs"
+
+[dependencies]
+resadeq-core = { path = "../resadeq-core" }
+
+[dev-dependencies]

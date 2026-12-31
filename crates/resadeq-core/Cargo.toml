@@ -1,0 +1,11 @@
+[package]
+name = "resadeq-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure Rust std-only multi-threaded Sequential Monte Carlo Resource Adequacy (LOLE, LOLH, EUE, NEUE), Markov & correlated cold-snap outages, chronological storage/hydro dispatch, multi-area network min-cost flow, and CRN Marginal/Average ELCC accreditation engine"
+
+[dependencies]
+
+[dev-dependencies]

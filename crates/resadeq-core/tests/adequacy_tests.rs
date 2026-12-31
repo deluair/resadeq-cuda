@@ -1,9 +1,9 @@
 use resadeq_core::{
     compute_average_elcc, compute_marginal_elcc, dunkelflaute_multizone_preset,
-    dunkelflaute_renewable_profile, evaluate_exact_copt, ieee_rts79_single_node, run_sequential_mc,
-    AdequacySystem, DispatchScratch, ElccConfig, ElccResource, ElccTarget, HydroUnit,
-    LoleDefinition, SimulationConfig, StorageUnit, ThermalOutageModel, ThermalUnit,
-    TransmissionLine, Zone,
+    dunkelflaute_renewable_profile, evaluate_exact_copt, ieee_rts79_single_node,
+    parse_scenario_json, run_sequential_mc, AdequacySystem, DispatchScratch, ElccConfig,
+    ElccResource, ElccTarget, FailureCluster, HydroUnit, LoleDefinition, SimulationConfig,
+    StorageUnit, ThermalOutageModel, ThermalUnit, TransmissionLine, WeatherYearSample, Zone,
 };
 
 fn build_binomial_test_system(
@@ -405,4 +405,360 @@ fn invalid_inputs_return_error_without_panic() {
         dispatch_cost_per_mwh: 0.001,
     };
     assert!(bad_hydro.validate(1, 8760).is_err());
+
+    // NaN / negative weather_years validation
+    let mut bad_wy = build_binomial_test_system(1, 100.0, 0.05, 50.0);
+    bad_wy.hours_per_year = 4;
+    bad_wy.zones[0].load_mw = vec![50.0; 4];
+    bad_wy.zones[0].renewable_mw = vec![0.0; 4];
+    bad_wy.weather_years = vec![WeatherYearSample {
+        load_mw: vec![vec![10.0, f64::NAN, 10.0, 10.0]],
+        renewable_mw: vec![vec![0.0; 4]],
+        temperature_c: Some(vec![vec![10.0, 10.0, f64::INFINITY, 10.0]]),
+    }];
+    assert!(bad_wy.validate().is_err());
+
+    // Malformed JSON inputs
+    assert!(parse_scenario_json("not json").is_err());
+    assert!(parse_scenario_json("{\"zones\": []}").is_err());
+    assert!(parse_scenario_json("{\"zones\": [{\"load_mw\": [1.0, -5.0]}]}").is_err());
+}
+
+#[test]
+fn negative_firm_capacity_consistency_across_single_lossless_and_lossy() {
+    let mut sc1 = DispatchScratch::new(1, &[]);
+    let cost1 = sc1
+        .solve_hour(
+            &[-50.0],
+            &[100.0],
+            &[10_000.0],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[],
+        )
+        .unwrap();
+    assert!((sc1.unserved_mw[0] - 150.0).abs() < 1e-10);
+    assert!((cost1 - 1_500_000.0).abs() < 1e-6);
+
+    let lines_ll = vec![TransmissionLine {
+        id: "0->1".to_string(),
+        from_zone: 0,
+        to_zone: 1,
+        atc_mw: 80.0,
+        wheeling_cost_per_mwh: 2.0,
+        loss_rate: 0.0,
+    }];
+    let mut sc_ll = DispatchScratch::new(2, &lines_ll);
+    let cost_ll = sc_ll
+        .solve_hour(
+            &[180.0, -40.0],
+            &[60.0, 50.0],
+            &[10_000.0, 12_000.0],
+            &[0.0; 2],
+            &[0.0; 2],
+            &[0.0; 2],
+            &[0.0; 2],
+            &[0.0; 2],
+            &lines_ll,
+        )
+        .unwrap();
+    assert!((sc_ll.line_flows_mw[0] - 80.0).abs() < 1e-9);
+    assert!((sc_ll.unserved_mw[1] - 10.0).abs() < 1e-9);
+    assert!((cost_ll - (10.0 * 12_000.0 + 80.0 * 2.0)).abs() < 1e-6);
+
+    let lines_lossy = vec![TransmissionLine {
+        id: "0->1".to_string(),
+        from_zone: 0,
+        to_zone: 1,
+        atc_mw: 80.0,
+        wheeling_cost_per_mwh: 2.0,
+        loss_rate: 0.05,
+    }];
+    let mut sc_ls = DispatchScratch::new(2, &lines_lossy);
+    let cost_ls = sc_ls
+        .solve_hour(
+            &[180.0, -40.0],
+            &[60.0, 50.0],
+            &[10_000.0, 12_000.0],
+            &[0.0; 2],
+            &[0.0; 2],
+            &[0.0; 2],
+            &[0.0; 2],
+            &[0.0; 2],
+            &lines_lossy,
+        )
+        .unwrap();
+    assert!((sc_ls.line_flows_mw[0] - 80.0).abs() < 1e-9);
+    assert!((sc_ls.unserved_mw[1] - 14.0).abs() < 1e-9);
+    assert!((cost_ls - (14.0 * 12_000.0 + 80.0 * 2.0)).abs() < 1e-6);
+}
+
+#[test]
+fn merit_order_respects_actual_hydro_bess_and_wheeling_costs() {
+    let sys = AdequacySystem {
+        hours_per_year: 24,
+        zones: vec![
+            Zone {
+                id: "Z0".to_string(),
+                voll_per_mwh: 10_000.0,
+                firm_capacity_mw: 100.0,
+                load_mw: vec![20.0; 24],
+                renewable_mw: vec![0.0; 24],
+                temperature_c: None,
+            },
+            Zone {
+                id: "Z1".to_string(),
+                voll_per_mwh: 10_000.0,
+                firm_capacity_mw: 0.0,
+                load_mw: vec![90.0; 24],
+                renewable_mw: vec![0.0; 24],
+                temperature_c: None,
+            },
+        ],
+        thermal_units: Vec::new(),
+        failure_clusters: Vec::new(),
+        storage_units: vec![StorageUnit {
+            id: "BESS".to_string(),
+            zone_idx: 1,
+            charge_power_mw: 50.0,
+            discharge_power_mw: 50.0,
+            energy_max_mwh: 500.0,
+            energy_min_mwh: 0.0,
+            initial_energy_mwh: 500.0,
+            charge_eff: 1.0,
+            discharge_eff: 1.0,
+            self_discharge_per_h: 0.0,
+            discharge_cost_per_mwh: 2.0,
+        }],
+        hydro_units: vec![HydroUnit {
+            id: "HYDRO".to_string(),
+            zone_idx: 1,
+            max_power_mw: 50.0,
+            min_release_mw: 0.0,
+            energy_max_mwh: 500.0,
+            energy_min_mwh: 0.0,
+            initial_energy_mwh: 500.0,
+            turbine_eff: 1.0,
+            inflow_mwh: vec![0.0; 24],
+            dispatch_cost_per_mwh: 10.0,
+        }],
+        lines: vec![TransmissionLine {
+            id: "0->1".to_string(),
+            from_zone: 0,
+            to_zone: 1,
+            atc_mw: 80.0,
+            wheeling_cost_per_mwh: 5.0,
+            loss_rate: 0.0,
+        }],
+        weather_years: Vec::new(),
+    };
+    let cfg = SimulationConfig {
+        n_years: 1,
+        seed: 1,
+        n_threads: 1,
+        ..SimulationConfig::default()
+    };
+    let m = run_sequential_mc(&sys, &cfg).unwrap();
+    // Hours 0..10: BESS (cost 2.0) supplies 50 MW/h + tie-line (cost 5.0) supplies 40 MW/h -> BESS empties at hour 10.
+    // Hours 10..24 (14h): tie-line maxes out at 80 MW/h ATC, so Hydro (cost 10.0) supplies remaining 10 MW/h -> 500 - 14*10 = 360 MWh.
+    assert!((m.eue_mwh_per_yr).abs() < 1e-9);
+    assert!((m.min_storage_soc_mwh[0]).abs() < 1e-9);
+    assert!((m.min_hydro_soc_mwh[0] - 360.0).abs() < 1e-9);
+}
+
+#[test]
+fn zero_cost_bess_prevents_simultaneous_charge_and_discharge() {
+    let lines = vec![TransmissionLine {
+        id: "0->1".to_string(),
+        from_zone: 0,
+        to_zone: 1,
+        atc_mw: 50.0,
+        wheeling_cost_per_mwh: 0.0,
+        loss_rate: 0.0,
+    }];
+    let mut sc = DispatchScratch::new(2, &lines);
+    let cost = sc
+        .solve_hour(
+            &[120.0, 40.0],
+            &[80.0, 100.0],
+            &[10_000.0, 10_000.0],
+            &[0.0; 2],
+            &[0.0; 2],
+            &[50.0, 30.0],
+            &[0.0, 0.0],
+            &[50.0, 30.0],
+            &lines,
+        )
+        .unwrap();
+    assert!((cost).abs() < 1e-12);
+    for z in 0..2 {
+        assert!(
+            !(sc.battery_charged_mw[z] > 1e-9 && sc.battery_discharged_mw[z] > 1e-9),
+            "simultaneous charge/discharge in zone {z}"
+        );
+    }
+
+    let lossy = vec![TransmissionLine {
+        id: "0->1".to_string(),
+        from_zone: 0,
+        to_zone: 1,
+        atc_mw: 50.0,
+        wheeling_cost_per_mwh: 1.0,
+        loss_rate: 0.05,
+    }];
+    let mut sc_lossy = DispatchScratch::new(2, &lossy);
+    let lossy_cost = sc_lossy
+        .solve_hour(
+            &[0.0, 0.0],
+            &[20.0, 0.0],
+            &[10_000.0, 10_000.0],
+            &[0.0; 2],
+            &[0.0; 2],
+            &[30.0, 0.0],
+            &[0.0, 0.0],
+            &[30.0, 0.0],
+            &lossy,
+        )
+        .unwrap();
+    assert!((sc_lossy.battery_discharged_mw[0] - 20.0).abs() < 1e-9);
+    assert!((sc_lossy.battery_charged_mw[0]).abs() < 1e-9);
+    assert!((lossy_cost).abs() < 1e-12);
+}
+
+#[test]
+fn edge_cases_zero_load_full_outage_extreme_cold_zero_storage_disconnected_zones() {
+    let zero_load_sys = build_binomial_test_system(2, 100.0, 0.05, 0.0);
+    let cfg = SimulationConfig {
+        n_years: 10,
+        seed: 7,
+        n_threads: 2,
+        ..SimulationConfig::default()
+    };
+    let m_zero = run_sequential_mc(&zero_load_sys, &cfg).unwrap();
+    assert_eq!(m_zero.eue_mwh_per_yr, 0.0);
+    assert_eq!(m_zero.neue_ppm, 0.0);
+    assert_eq!(m_zero.lole_days_per_yr, 0.0);
+
+    let full_out_sys = AdequacySystem {
+        hours_per_year: 48,
+        zones: vec![Zone {
+            id: "Z0".to_string(),
+            voll_per_mwh: 10_000.0,
+            firm_capacity_mw: 0.0,
+            load_mw: vec![100.0; 48],
+            renewable_mw: vec![0.0; 48],
+            temperature_c: None,
+        }],
+        thermal_units: vec![ThermalUnit {
+            id: "DEAD".to_string(),
+            zone_idx: 0,
+            capacity_mw: 100.0,
+            outage_model: ThermalOutageModel::two_state_mttf_mttr(1e-9, 1e9).unwrap(),
+        }],
+        failure_clusters: Vec::new(),
+        storage_units: vec![StorageUnit {
+            id: "ZERO_BESS".to_string(),
+            zone_idx: 0,
+            charge_power_mw: 0.0,
+            discharge_power_mw: 0.0,
+            energy_max_mwh: 0.0,
+            energy_min_mwh: 0.0,
+            initial_energy_mwh: 0.0,
+            charge_eff: 0.9,
+            discharge_eff: 0.9,
+            self_discharge_per_h: 0.0,
+            discharge_cost_per_mwh: 0.0,
+        }],
+        hydro_units: vec![HydroUnit {
+            id: "ZERO_HYDRO".to_string(),
+            zone_idx: 0,
+            max_power_mw: 0.0,
+            min_release_mw: 0.0,
+            energy_max_mwh: 0.0,
+            energy_min_mwh: 0.0,
+            initial_energy_mwh: 0.0,
+            turbine_eff: 0.9,
+            inflow_mwh: vec![0.0; 48],
+            dispatch_cost_per_mwh: 0.0,
+        }],
+        lines: Vec::new(),
+        weather_years: Vec::new(),
+    };
+    let m_dead = run_sequential_mc(&full_out_sys, &cfg).unwrap();
+    assert!((m_dead.eue_mwh_per_yr - 4800.0).abs() < 1e-6);
+    assert!((m_dead.lolh_hours_per_yr - 48.0).abs() < 1e-6);
+    assert!((m_dead.neue_ppm - 1_000_000.0).abs() < 1e-3);
+
+    let mut cold_sys = build_binomial_test_system(2, 100.0, 0.02, 150.0);
+    cold_sys.hours_per_year = 240;
+    cold_sys.zones[0].load_mw = vec![150.0; 240];
+    cold_sys.zones[0].renewable_mw = vec![0.0; 240];
+    cold_sys.zones[0].temperature_c = Some(vec![-40.0; 240]);
+    cold_sys.failure_clusters.push(FailureCluster {
+        id: "ARCTIC".to_string(),
+        zone_idx: 0,
+        unit_indices: vec![0, 1],
+        cold_threshold_c: -5.0,
+        severe_cold_c: -20.0,
+        common_mode_onset_prob: 0.5,
+        mean_duration_h: 12.0,
+        cold_fail_multiplier: 4.0,
+        cluster_availability_cap: 0.25,
+    });
+    let m_cold = run_sequential_mc(&cold_sys, &cfg).unwrap();
+    assert!(m_cold.cluster_outage_hours_per_yr > 100.0);
+    assert!(m_cold.eue_mwh_per_yr > 0.0);
+
+    let disc_ll = vec![TransmissionLine {
+        id: "0->1".to_string(),
+        from_zone: 0,
+        to_zone: 1,
+        atc_mw: 100.0,
+        wheeling_cost_per_mwh: 1.0,
+        loss_rate: 0.0,
+    }];
+    let mut sc_d_ll = DispatchScratch::new(3, &disc_ll);
+    sc_d_ll
+        .solve_hour(
+            &[200.0, 0.0, 10.0],
+            &[50.0, 50.0, 40.0],
+            &[10_000.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &disc_ll,
+        )
+        .unwrap();
+    assert!(sc_d_ll.unserved_mw[1].abs() < 1e-9);
+    assert!((sc_d_ll.unserved_mw[2] - 30.0).abs() < 1e-9);
+
+    let disc_ls = vec![TransmissionLine {
+        id: "0->1".to_string(),
+        from_zone: 0,
+        to_zone: 1,
+        atc_mw: 100.0,
+        wheeling_cost_per_mwh: 1.0,
+        loss_rate: 0.1,
+    }];
+    let mut sc_d_ls = DispatchScratch::new(3, &disc_ls);
+    sc_d_ls
+        .solve_hour(
+            &[200.0, 0.0, 10.0],
+            &[50.0, 45.0, 40.0],
+            &[10_000.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &disc_ls,
+        )
+        .unwrap();
+    assert!(sc_d_ls.unserved_mw[1].abs() < 1e-9);
+    assert!((sc_d_ls.unserved_mw[2] - 30.0).abs() < 1e-9);
 }

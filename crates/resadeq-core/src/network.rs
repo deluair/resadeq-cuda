@@ -111,6 +111,8 @@ pub struct DispatchScratch {
     /// Directed transmission flow per line (MW) from the last solved hour.
     pub line_flows_mw: Vec<f64>,
     // Tracking edge handles in graph.
+    eff_gen: Vec<f64>,
+    eff_load: Vec<f64>,
     unserved_edge_idx: Vec<(usize, usize)>,
     hydro_edge_idx: Vec<(usize, usize)>,
     bess_dis_edge_idx: Vec<(usize, usize)>,
@@ -139,6 +141,8 @@ impl DispatchScratch {
             battery_discharged_mw: vec![0.0; n_zones],
             battery_charged_mw: vec![0.0; n_zones],
             line_flows_mw: vec![0.0; lines.len()],
+            eff_gen: vec![0.0; n_zones],
+            eff_load: vec![0.0; n_zones],
             unserved_edge_idx: vec![(0, 0); n_zones],
             hydro_edge_idx: vec![(0, 0); n_zones],
             bess_dis_edge_idx: vec![(0, 0); n_zones],
@@ -288,10 +292,18 @@ impl DispatchScratch {
         self.battery_charged_mw.fill(0.0);
         self.line_flows_mw.fill(0.0);
 
+        // Fold any negative firm-capacity/net-generation offsets into effective zonal load
+        // so all supply/demand/unserved bounds stay non-negative and consistent.
+        for z in 0..z_cnt {
+            let neg = (-gen_mw[z]).max(0.0);
+            self.eff_gen[z] = gen_mw[z].max(0.0);
+            self.eff_load[z] = load_mw[z].max(0.0) + neg;
+        }
+
         // Fast-path for single-zone systems (exact arithmetic, zero graph allocation).
         if z_cnt == 1 {
-            let g = gen_mw[0];
-            let l = load_mw[0];
+            let g = self.eff_gen[0];
+            let l = self.eff_load[0];
             if g >= l {
                 let surplus = g - l;
                 let charge = surplus.min(bess_ch_max_mw[0]);
@@ -331,22 +343,22 @@ impl DispatchScratch {
         let mut any_deficit = false;
         let mut any_unfilled_charge = false;
         let mut any_remaining_surplus = false;
-        for z in 0..z_cnt {
-            if gen_mw[z] + 1e-11 < load_mw[z] {
+        for (z, &ch_max) in bess_ch_max_mw.iter().enumerate().take(z_cnt) {
+            if self.eff_gen[z] + 1e-11 < self.eff_load[z] {
                 any_deficit = true;
                 break;
             }
-            let surplus = (gen_mw[z] - load_mw[z]).max(0.0);
-            if surplus > bess_ch_max_mw[z] + 1e-11 {
+            let surplus = (self.eff_gen[z] - self.eff_load[z]).max(0.0);
+            if surplus > ch_max + 1e-11 {
                 any_remaining_surplus = true;
-            } else if bess_ch_max_mw[z] > surplus + 1e-11 {
+            } else if ch_max > surplus + 1e-11 {
                 any_unfilled_charge = true;
             }
         }
         if !(any_deficit || any_unfilled_charge && any_remaining_surplus) {
-            for z in 0..z_cnt {
-                let surplus = (gen_mw[z] - load_mw[z]).max(0.0);
-                let ch = surplus.min(bess_ch_max_mw[z]);
+            for (z, &ch_max) in bess_ch_max_mw.iter().enumerate().take(z_cnt) {
+                let surplus = (self.eff_gen[z] - self.eff_load[z]).max(0.0);
+                let ch = surplus.min(ch_max);
                 self.battery_charged_mw[z] = ch;
                 self.curtailed_mw[z] = (surplus - ch).max(0.0);
             }
@@ -355,8 +367,6 @@ impl DispatchScratch {
 
         if self.has_losses {
             return self.solve_lossy_simplex(
-                gen_mw,
-                load_mw,
                 voll_per_mwh,
                 hydro_dis_max_mw,
                 hydro_cost,
@@ -376,22 +386,22 @@ impl DispatchScratch {
         let mut total_load = 0.0;
         let mut gen_edge_idx = vec![(0usize, 0usize); z_cnt];
         for z in 0..z_cnt {
-            let l = load_mw[z].max(0.0);
+            let l = self.eff_load[z];
             total_load += l;
-            if gen_mw[z] > 0.0 {
-                gen_edge_idx[z] = self.add_edge(source, z, gen_mw[z], 0.0);
+            if self.eff_gen[z] > 0.0 {
+                gen_edge_idx[z] = self.add_edge(source, z, self.eff_gen[z], 0.0);
             } else {
                 gen_edge_idx[z] = (usize::MAX, 0);
             }
             if hydro_dis_max_mw[z] > 0.0 {
-                self.hydro_edge_idx[z] =
-                    self.add_edge(source, z, hydro_dis_max_mw[z], hydro_cost[z]);
+                let h_price = hydro_cost[z].max(5e-6);
+                self.hydro_edge_idx[z] = self.add_edge(source, z, hydro_dis_max_mw[z], h_price);
             } else {
                 self.hydro_edge_idx[z] = (usize::MAX, 0);
             }
             if bess_dis_max_mw[z] > 0.0 {
-                self.bess_dis_edge_idx[z] =
-                    self.add_edge(source, z, bess_dis_max_mw[z], bess_dis_cost[z]);
+                let b_price = bess_dis_cost[z].max(1e-5);
+                self.bess_dis_edge_idx[z] = self.add_edge(source, z, bess_dis_max_mw[z], b_price);
             } else {
                 self.bess_dis_edge_idx[z] = (usize::MAX, 0);
             }
@@ -415,10 +425,11 @@ impl DispatchScratch {
             }
         }
 
-        let (_flow1, mut total_cost) = self.run_mcmf(source, sink, total_load, None);
+        let (_flow1, _raw_cost1) = self.run_mcmf(source, sink, total_load, None);
 
         let mut total_rem_gen = 0.0;
         let mut total_ch_cap = 0.0;
+        let mut total_cost = 0.0;
         for z in 0..z_cnt {
             let used_gen = if gen_edge_idx[z].0 != usize::MAX {
                 let (u, ei) = gen_edge_idx[z];
@@ -426,21 +437,30 @@ impl DispatchScratch {
             } else {
                 0.0
             };
-            self.rem_gen[z] = (gen_mw[z] - used_gen).max(0.0);
+            self.rem_gen[z] = (self.eff_gen[z] - used_gen).max(0.0);
             total_rem_gen += self.rem_gen[z];
-            total_ch_cap += bess_ch_max_mw[z];
 
             if self.hydro_edge_idx[z].0 != usize::MAX {
                 let (u, ei) = self.hydro_edge_idx[z];
-                self.hydro_dispatched_mw[z] = self.adj[u][ei].flow.max(0.0);
+                let hf = self.adj[u][ei].flow.max(0.0);
+                self.hydro_dispatched_mw[z] = hf;
+                total_cost += hf * hydro_cost[z];
             }
             if self.bess_dis_edge_idx[z].0 != usize::MAX {
                 let (u, ei) = self.bess_dis_edge_idx[z];
-                self.battery_discharged_mw[z] = self.adj[u][ei].flow.max(0.0);
+                let bf = self.adj[u][ei].flow.max(0.0);
+                self.battery_discharged_mw[z] = bf;
+                total_cost += bf * bess_dis_cost[z];
             }
             if self.unserved_edge_idx[z].0 != usize::MAX {
                 let (u, ei) = self.unserved_edge_idx[z];
-                self.unserved_mw[z] = self.adj[u][ei].flow.max(0.0);
+                let uf = self.adj[u][ei].flow.max(0.0);
+                self.unserved_mw[z] = uf;
+                total_cost += uf * voll_per_mwh[z];
+            }
+            // Prevent simultaneous charge and discharge in the same zone during Step 2.
+            if self.battery_discharged_mw[z] <= 1e-11 {
+                total_ch_cap += bess_ch_max_mw[z];
             }
         }
         for (idx, line) in lines.iter().enumerate() {
@@ -448,6 +468,7 @@ impl DispatchScratch {
                 let (u, ei) = self.line_edge_idx[idx];
                 let f = self.adj[u][ei].flow.max(0.0);
                 self.line_flows_mw[idx] = f;
+                total_cost += f * line.wheeling_cost_per_mwh;
                 self.rem_line_cap[idx] = (line.atc_mw - f).max(0.0);
             } else {
                 self.rem_line_cap[idx] = 0.0;
@@ -462,10 +483,15 @@ impl DispatchScratch {
             let mut rem_surplus = 0.0;
             let mut rem_ch = 0.0;
             for (z, rem_cap) in rem_ch_cap.iter_mut().enumerate().take(z_cnt) {
-                let local_ch = self.rem_gen[z].min(bess_ch_max_mw[z]);
+                let eff_ch_max = if self.battery_discharged_mw[z] <= 1e-11 {
+                    bess_ch_max_mw[z]
+                } else {
+                    0.0
+                };
+                let local_ch = self.rem_gen[z].min(eff_ch_max);
                 self.battery_charged_mw[z] = local_ch;
                 self.rem_gen[z] -= local_ch;
-                *rem_cap = bess_ch_max_mw[z] - local_ch;
+                *rem_cap = eff_ch_max - local_ch;
                 rem_surplus += self.rem_gen[z];
                 rem_ch += *rem_cap;
             }
@@ -517,20 +543,20 @@ impl DispatchScratch {
         }
 
         // Compute exact zonal curtailment from flow balance:
-        // gen_z + hydro_dis_z + unserved_z + imports_z = load_z + bess_ch_z + exports_z + curtailed_z
+        // eff_gen_z + hydro_dis_z + bess_dis_z + unserved_z + imports_z = eff_load_z + bess_ch_z + exports_z + curtailed_z
         let mut net_imports = vec![0.0; z_cnt];
         for (idx, line) in lines.iter().enumerate() {
             let f = self.line_flows_mw[idx];
             net_imports[line.from_zone] -= f;
             net_imports[line.to_zone] += f;
         }
-        for z in 0..z_cnt {
-            let supply = gen_mw[z]
+        for (z, &imp) in net_imports.iter().enumerate().take(z_cnt) {
+            let supply = self.eff_gen[z]
                 + self.hydro_dispatched_mw[z]
                 + self.battery_discharged_mw[z]
                 + self.unserved_mw[z]
-                + net_imports[z];
-            let demand = load_mw[z] + self.battery_charged_mw[z];
+                + imp;
+            let demand = self.eff_load[z] + self.battery_charged_mw[z];
             self.curtailed_mw[z] = (supply - demand).max(0.0);
         }
 
@@ -542,8 +568,6 @@ impl DispatchScratch {
     #[allow(clippy::too_many_arguments)]
     fn solve_lossy_simplex(
         &mut self,
-        gen_mw: &[f64],
-        load_mw: &[f64],
         voll_per_mwh: &[f64],
         hydro_dis_max_mw: &[f64],
         hydro_cost: &[f64],
@@ -553,22 +577,6 @@ impl DispatchScratch {
         lines: &[TransmissionLine],
     ) -> ResadeqResult<f64> {
         let z_cnt = self.n_zones;
-        // Variables:
-        // For each zone z:
-        //   - curtailment s_z in [0, gen_mw[z]] (cost 0)
-        //   - unserved u_z in [0, load_mw[z]] (cost voll[z])
-        //   - hydro_dis h_z in [0, hydro_dis_max_mw[z]] (cost hydro_cost[z])
-        //   - bess_dis d_z in [0, bess_dis_max_mw[z]] (cost bess_dis_cost[z])
-        //   - bess_ch c_z in [0, bess_ch_max_mw[z]] (cost -1e-4 to prefer charging surplus)
-        // For each line e:
-        //   - flow f_e in [0, atc_mw] (cost wheeling_cost)
-        // Equality constraint for zone z:
-        //   -s_z + u_z + h_z + d_z - c_z + sum_{in} (1 - loss_e) f_e - sum_{out} f_e = load_z - gen_z
-        // Notice: u_z (or s_z) immediately gives a trivial diagonal feasible initial basis!
-        // Specifically:
-        //   if rhs_z = load_z - gen_z >= 0: set u_z = rhs_z (within [0, load_z] since rhs_z <= load_z!), basic = u_z
-        //   if rhs_z < 0: set s_z = -rhs_z (within [0, gen_z] since -rhs_z <= gen_z!), basic = s_z
-        // Wait: that initial basis is ALWAYS strictly primal-feasible with zero Phase-I needed!
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum VarKind {
             Curtail(usize),
@@ -579,7 +587,8 @@ impl DispatchScratch {
             Line(usize),
         }
 
-        let mut vars: Vec<(VarKind, f64, f64)> = Vec::with_capacity(z_cnt * 5 + lines.len());
+        // `(kind, upper_bound, pricing_cost, true_cost)`
+        let mut vars: Vec<(VarKind, f64, f64, f64)> = Vec::with_capacity(z_cnt * 5 + lines.len());
         let mut curt_var = vec![0usize; z_cnt];
         let mut unserv_var = vec![0usize; z_cnt];
         let mut hydro_var = vec![0usize; z_cnt];
@@ -589,23 +598,30 @@ impl DispatchScratch {
 
         for z in 0..z_cnt {
             curt_var[z] = vars.len();
-            vars.push((VarKind::Curtail(z), gen_mw[z].max(0.0), 0.0));
+            vars.push((VarKind::Curtail(z), self.eff_gen[z], 0.0, 0.0));
             unserv_var[z] = vars.len();
-            vars.push((VarKind::Unserved(z), load_mw[z].max(0.0), voll_per_mwh[z]));
+            vars.push((
+                VarKind::Unserved(z),
+                self.eff_load[z],
+                voll_per_mwh[z],
+                voll_per_mwh[z],
+            ));
             hydro_var[z] = vars.len();
             vars.push((
                 VarKind::HydroDis(z),
                 hydro_dis_max_mw[z].max(0.0),
+                hydro_cost[z].max(5e-6),
                 hydro_cost[z],
             ));
             bdis_var[z] = vars.len();
             vars.push((
                 VarKind::BessDis(z),
                 bess_dis_max_mw[z].max(0.0),
-                bess_dis_cost[z].max(1e-4),
+                bess_dis_cost[z].max(1e-5),
+                bess_dis_cost[z],
             ));
             bch_var[z] = vars.len();
-            vars.push((VarKind::BessCh(z), bess_ch_max_mw[z].max(0.0), -1e-6));
+            vars.push((VarKind::BessCh(z), bess_ch_max_mw[z].max(0.0), -1e-6, 0.0));
         }
         for (idx, line) in lines.iter().enumerate() {
             line_var[idx] = vars.len();
@@ -613,13 +629,13 @@ impl DispatchScratch {
                 VarKind::Line(idx),
                 line.atc_mw.max(0.0),
                 line.wheeling_cost_per_mwh,
+                line.wheeling_cost_per_mwh,
             ));
         }
 
         let n_vars = vars.len();
-        // Sparse-ish dense column matrix: col[j] has entries for rows (z_cnt).
         let mut a = vec![vec![0.0; z_cnt]; n_vars];
-        for (j, &(kind, _, _)) in vars.iter().enumerate() {
+        for (j, &(kind, _, _, _)) in vars.iter().enumerate() {
             match kind {
                 VarKind::Curtail(z) => a[j][z] = -1.0,
                 VarKind::Unserved(z) => a[j][z] = 1.0,
@@ -640,7 +656,7 @@ impl DispatchScratch {
         let mut basis = vec![0usize; z_cnt];
 
         for z in 0..z_cnt {
-            let rhs = load_mw[z] - gen_mw[z];
+            let rhs = self.eff_load[z] - self.eff_gen[z];
             if rhs >= 0.0 {
                 let bv = unserv_var[z];
                 basis[z] = bv;
@@ -658,10 +674,9 @@ impl DispatchScratch {
         let mut b_mat = vec![0.0; z_cnt * z_cnt];
         let mut pi = vec![0.0; z_cnt];
         let mut d = vec![0.0; z_cnt];
-        const TOL: f64 = 1e-9;
+        const TOL: f64 = 1e-11;
 
         for _iter in 0..5000 {
-            // Build basis matrix B (columns basis[0..z_cnt]) and solve B^T * pi = c_B.
             for r in 0..z_cnt {
                 for c in 0..z_cnt {
                     b_mat[r * z_cnt + c] = a[basis[c]][r];
@@ -670,10 +685,9 @@ impl DispatchScratch {
             let c_b: Vec<f64> = basis.iter().map(|&j| vars[j].2).collect();
             solve_linear_transpose(z_cnt, &b_mat, &c_b, &mut pi)?;
 
-            // Find entering non-basic variable via Dantzig most-negative reduced cost.
-            let mut enter: Option<(usize, f64, bool)> = None; // (var_idx, rc, from_lower)
+            let mut enter: Option<(usize, f64, bool)> = None;
             let mut best_improve = TOL;
-            for (j, &(_, ub, cost)) in vars.iter().enumerate() {
+            for (j, &(_, ub, cost, _)) in vars.iter().enumerate() {
                 if is_basic[j] || ub <= 1e-12 {
                     continue;
                 }
@@ -695,13 +709,12 @@ impl DispatchScratch {
                 break;
             };
 
-            // Solve B * d = a[e_idx].
             solve_linear(z_cnt, &b_mat, &a[e_idx], &mut d)?;
 
             let dir = if from_lower { 1.0 } else { -1.0 };
             let ub_e = vars[e_idx].1;
             let mut min_step = ub_e;
-            let mut leave_pos: Option<(usize, bool)> = None; // (basis_row, leaves_to_upper)
+            let mut leave_pos: Option<(usize, bool)> = None;
 
             for r in 0..z_cnt {
                 let bv = basis[r];
@@ -741,32 +754,31 @@ impl DispatchScratch {
                 is_basic[e_idx] = true;
                 at_upper[e_idx] = false;
             } else {
-                // Entering variable flipped from lower <-> upper without changing basis.
                 at_upper[e_idx] = from_lower;
             }
         }
 
         let mut total_cost = 0.0;
-        for (j, &(kind, _, cost)) in vars.iter().enumerate() {
+        for (j, &(kind, _, _, true_cost)) in vars.iter().enumerate() {
             let val = x[j].max(0.0);
             match kind {
                 VarKind::Curtail(z) => self.curtailed_mw[z] = val,
                 VarKind::Unserved(z) => {
                     self.unserved_mw[z] = val;
-                    total_cost += val * cost;
+                    total_cost += val * true_cost;
                 }
                 VarKind::HydroDis(z) => {
                     self.hydro_dispatched_mw[z] = val;
-                    total_cost += val * cost;
+                    total_cost += val * true_cost;
                 }
                 VarKind::BessDis(z) => {
                     self.battery_discharged_mw[z] = val;
-                    total_cost += val * cost;
+                    total_cost += val * true_cost;
                 }
                 VarKind::BessCh(z) => self.battery_charged_mw[z] = val,
                 VarKind::Line(e) => {
                     self.line_flows_mw[e] = val;
-                    total_cost += val * cost;
+                    total_cost += val * true_cost;
                 }
             }
         }

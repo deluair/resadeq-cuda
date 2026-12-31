@@ -180,6 +180,20 @@ impl AdequacySystem {
                         "weather_year[{wy_idx}] zone {z} hourly trace length mismatch"
                     )));
                 }
+                for (h, &v) in wy.load_mw[z].iter().enumerate() {
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(ResadeqError::InvalidInput(format!(
+                            "weather_year[{wy_idx}] zone {z} load_mw[{h}] must be finite and >= 0"
+                        )));
+                    }
+                }
+                for (h, &v) in wy.renewable_mw[z].iter().enumerate() {
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(ResadeqError::InvalidInput(format!(
+                            "weather_year[{wy_idx}] zone {z} renewable_mw[{h}] must be finite and >= 0"
+                        )));
+                    }
+                }
             }
             if let Some(temps) = &wy.temperature_c {
                 if temps.len() != n_zones {
@@ -192,6 +206,13 @@ impl AdequacySystem {
                         return Err(ResadeqError::InvalidInput(format!(
                             "weather_year[{wy_idx}] temperature zone {z} len mismatch"
                         )));
+                    }
+                    for (h, &t) in tz.iter().enumerate() {
+                        if !t.is_finite() {
+                            return Err(ResadeqError::InvalidInput(format!(
+                                "weather_year[{wy_idx}] temperature zone {z}[{h}] must be finite"
+                            )));
+                        }
                     }
                 }
             }

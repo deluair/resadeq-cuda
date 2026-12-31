@@ -243,13 +243,23 @@ impl WorkerBuffers {
             }
         }
 
-        let mut hydro_cost = vec![0.0005_f64; n_zones];
+        let mut hydro_cost = vec![f64::INFINITY; n_zones];
         for h in &system.hydro_units {
             hydro_cost[h.zone_idx] = hydro_cost[h.zone_idx].min(h.dispatch_cost_per_mwh);
         }
-        let mut bess_dis_cost = vec![0.001_f64; n_zones];
+        for c in &mut hydro_cost {
+            if !c.is_finite() {
+                *c = 0.0;
+            }
+        }
+        let mut bess_dis_cost = vec![f64::INFINITY; n_zones];
         for s in &system.storage_units {
             bess_dis_cost[s.zone_idx] = bess_dis_cost[s.zone_idx].min(s.discharge_cost_per_mwh);
+        }
+        for c in &mut bess_dis_cost {
+            if !c.is_finite() {
+                *c = 0.0;
+            }
         }
 
         Self {
@@ -465,16 +475,35 @@ impl WorkerBuffers {
                 self.hydro_dis_max_mw.fill(0.0);
                 self.bess_dis_max_mw.fill(0.0);
                 self.bess_ch_max_mw.fill(0.0);
+                self.hydro_cost.fill(f64::INFINITY);
+                self.bess_dis_cost.fill(f64::INFINITY);
                 for (i, hu) in system.hydro_units.iter().enumerate() {
                     let (mand, disc, post_inflow) = hu.hourly_limits(self.hydro_soc[i], h, 1.0);
                     self.hydro_mand_mw[i] = mand;
                     self.hydro_post_inflow[i] = post_inflow;
                     self.gen_mw[hu.zone_idx] += mand;
                     self.hydro_dis_max_mw[hu.zone_idx] += disc;
+                    if disc > 0.0 && hu.dispatch_cost_per_mwh < self.hydro_cost[hu.zone_idx] {
+                        self.hydro_cost[hu.zone_idx] = hu.dispatch_cost_per_mwh;
+                    }
                 }
                 for (i, su) in system.storage_units.iter().enumerate() {
-                    self.bess_dis_max_mw[su.zone_idx] += su.max_discharge_mw(self.storage_soc[i]);
+                    let dcap = su.max_discharge_mw(self.storage_soc[i]);
+                    self.bess_dis_max_mw[su.zone_idx] += dcap;
                     self.bess_ch_max_mw[su.zone_idx] += su.max_charge_mw(self.storage_soc[i]);
+                    if dcap > 0.0 && su.discharge_cost_per_mwh < self.bess_dis_cost[su.zone_idx] {
+                        self.bess_dis_cost[su.zone_idx] = su.discharge_cost_per_mwh;
+                    }
+                }
+                for c in &mut self.hydro_cost {
+                    if !c.is_finite() {
+                        *c = 0.0;
+                    }
+                }
+                for c in &mut self.bess_dis_cost {
+                    if !c.is_finite() {
+                        *c = 0.0;
+                    }
                 }
             }
 

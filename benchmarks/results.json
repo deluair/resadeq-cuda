@@ -2,33 +2,33 @@
   "repo": "resadeq-cuda",
   "crate": "resadeq",
   "domain": "energy",
-  "measured_at_utc": "2026-12-31T01:40:18Z",
+  "measured_at_utc": "2026-12-31T02:00:59Z",
   "primary_host": "m5",
   "workload": "IEEE RTS-79 32-unit sequential chronological Monte Carlo, 10,000 synthetic years x 8,760 hours (87.6M unit-hours x 32)",
   "engines": {
     "rust_m5": {
-      "median_ms": 858.739,
-      "scale_ms_median": 858.739,
-      "peak_rss_mib": 4.828,
+      "median_ms": 568.6241,
+      "scale_ms_median": 568.6241,
+      "peak_rss_mib": 4.797,
       "execution": "multi-threaded std::thread::scope (10 threads)"
     },
     "rust_1t_m5": {
-      "median_ms": 5164.9071,
-      "scale_ms_median": 5164.9071,
-      "peak_rss_mib": 3.82,
+      "median_ms": 1830.2044,
+      "scale_ms_median": 1830.2044,
+      "peak_rss_mib": 3.883,
       "execution": "single-threaded Rust (--threads 1)"
     },
     "python_m5": {
-      "median_ms": 56451.7395,
-      "scale_ms_median": 56451.7395,
-      "peak_rss_mib": 98.344,
+      "median_ms": 19618.0615,
+      "scale_ms_median": 19618.0615,
+      "peak_rss_mib": 93.594,
       "execution": "vectorized NumPy (batch=200 years)"
     }
   },
   "speedups": {
-    "rust_vs_python": 65.738,
-    "rust_1t_vs_python": 10.93,
-    "rust_mt_vs_1t": 6.015
+    "rust_vs_python": 34.501,
+    "rust_1t_vs_python": 10.719,
+    "rust_mt_vs_1t": 3.219
   },
   "parity": {
     "max_abs_diff": 4.256e-11,

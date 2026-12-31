@@ -2,6 +2,7 @@
 //! COPT analytical verification, multi-area network dispatch, and Marginal/Average ELCC.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 use std::env;
 use std::fs;

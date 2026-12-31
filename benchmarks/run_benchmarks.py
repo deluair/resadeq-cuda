@@ -77,8 +77,10 @@ def solve_dispatch_scipy(case: dict) -> dict:
     import numpy as np
     from scipy.optimize import linprog
 
-    gen = case["gen_mw"]
-    load = case["load_mw"]
+    gen_raw = case["gen_mw"]
+    load_raw = case["load_mw"]
+    gen = [max(0.0, g) for g in gen_raw]
+    load = [max(0.0, l) + max(0.0, -g) for g, l in zip(gen_raw, load_raw, strict=True)]
     voll = case["voll_per_mwh"]
     h_dis = case["hydro_dis_max_mw"]
     h_cost = case["hydro_cost"]
@@ -101,11 +103,11 @@ def solve_dispatch_scipy(case: dict) -> dict:
         c[z_cnt + z] = voll[z]
     for z in range(z_cnt):
         bounds.append((0.0, h_dis[z]))  # hydro_dis
-        c[2 * z_cnt + z] = h_cost[z]
+        c[2 * z_cnt + z] = max(h_cost[z], 5e-6)
     for z in range(z_cnt):
         bounds.append((0.0, b_dis[z]))  # bess_dis
         # Match small charging tie-breaker hierarchy (discharge > 0 > charge_bonus)
-        c[3 * z_cnt + z] = max(b_cost[z], 1e-4)
+        c[3 * z_cnt + z] = max(b_cost[z], 1e-5)
     for z in range(z_cnt):
         bounds.append((0.0, b_ch[z]))  # bess_ch
         c[4 * z_cnt + z] = -1e-6

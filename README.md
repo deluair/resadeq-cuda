@@ -49,12 +49,12 @@ Measured by `benchmarks/run_benchmarks.py` on the 32-unit IEEE RTS-79 sequential
 
 | Engine | Execution Mode | Median Time (ms) | Peak RSS (MiB) | Speedup vs NumPy |
 |---|---|---|---|---|
-| `resadeq` (Rust) | Multi-threaded (`std::thread::scope`, 10 threads) | 858.739 | 4.828 | 65.738× |
-| `resadeq` (Rust) | Single-threaded (`--threads 1`) | 5164.9071 | 3.82 | 10.93× |
-| Python / NumPy reference | Vectorized NumPy (`batch=200` years) | 56451.7395 | 98.344 | — |
+| `resadeq` (Rust) | Multi-threaded (`std::thread::scope`, 10 threads) | 568.6241 | 4.797 | 34.501× |
+| `resadeq` (Rust) | Single-threaded (`--threads 1`) | 1830.2044 | 3.883 | 10.719× |
+| Python / NumPy reference | Vectorized NumPy (`batch=200` years) | 19618.0615 | 93.594 | — |
 
 Parity & verification receipts (`benchmarks/results.json`):
-- Multi-zone network dispatch vs independent `scipy.optimize.linprog` (`HiGHS`, across 5 lossless, congested, lossy, and VOLL-tradeoff cases): `max_abs_diff = 4.256e-11` (`<= 1e-9`)
+- Multi-zone network dispatch vs independent `scipy.optimize.linprog` (`HiGHS`, across 7 lossless, congested, lossy, negative-firm-offset, zero-cost-BESS, and VOLL-tradeoff cases): `max_abs_diff = 4.256e-11` (`<= 1e-9`)
 - Exact COPT vs 100,000-yr sequential MC (heterogeneous 2-state & 3-state derated fleet):
   - `LOLH` relative difference: `0.0004414` (`<= 1e-3`)
   - `EUE` relative difference: `0.0009674` (`<= 1e-3`)

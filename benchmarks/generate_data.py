@@ -134,7 +134,7 @@ def generate_dispatch_cases() -> dict:
                 {"from_zone": 0, "to_zone": 1, "atc_mw": 60.0, "wheeling_cost_per_mwh": 1.5, "loss_rate": 0.0},
                 {"from_zone": 0, "to_zone": 2, "atc_mw": 70.0, "wheeling_cost_per_mwh": 1.0, "loss_rate": 0.0},
                 {"from_zone": 2, "to_zone": 3, "atc_mw": 55.0, "wheeling_cost_per_mwh": 2.5, "loss_rate": 0.0},
-                {"from_zone": 1, "to_zone": 3, "atc_mw": 40.0, "wheeling_cost_per_mwh": 2.0, "loss_rate": 0.0},
+                {"from_zone": 1, "to_zone": 3, "atc_mw": 40.0, "wheeling_cost_per_mwh": 2.2, "loss_rate": 0.0},
             ],
         },
         # Case 2: Lossy transmission network (5%-8% line losses)
@@ -180,6 +180,34 @@ def generate_dispatch_cases() -> dict:
             "bess_ch_max_mw": [0.0, 0.0],
             "lines": [
                 {"from_zone": 0, "to_zone": 1, "atc_mw": 100.0, "wheeling_cost_per_mwh": 80.0, "loss_rate": 0.0},
+            ],
+        },
+        # Case 5: Negative gen_mw (from negative firm_capacity_mw during ELCC calibration) in lossy network
+        {
+            "gen_mw": [180.0, -40.0],
+            "load_mw": [60.0, 50.0],
+            "voll_per_mwh": [10000.0, 12000.0],
+            "hydro_dis_max_mw": [0.0, 10.0],
+            "hydro_cost": [0.0005, 0.0005],
+            "bess_dis_max_mw": [0.0, 15.0],
+            "bess_dis_cost": [0.0, 0.0],
+            "bess_ch_max_mw": [20.0, 15.0],
+            "lines": [
+                {"from_zone": 0, "to_zone": 1, "atc_mw": 80.0, "wheeling_cost_per_mwh": 1.0, "loss_rate": 0.05},
+            ],
+        },
+        # Case 6: Zero-cost BESS + zero wheeling cost (anti-simultaneous charge/discharge)
+        {
+            "gen_mw": [120.0, 40.0],
+            "load_mw": [80.0, 100.0],
+            "voll_per_mwh": [10000.0, 10000.0],
+            "hydro_dis_max_mw": [0.0, 0.0],
+            "hydro_cost": [0.0, 0.0],
+            "bess_dis_max_mw": [50.0, 30.0],
+            "bess_dis_cost": [0.0, 0.0],
+            "bess_ch_max_mw": [50.0, 30.0],
+            "lines": [
+                {"from_zone": 0, "to_zone": 1, "atc_mw": 50.0, "wheeling_cost_per_mwh": 0.0, "loss_rate": 0.0},
             ],
         },
     ]
